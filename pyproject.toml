@@ -26,6 +26,13 @@ classifiers = [
 # Zero runtime dependencies: stdlib only.
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/Hardonian/silicon-sched"
+Repository = "https://github.com/Hardonian/silicon-sched"
+Issues = "https://github.com/Hardonian/silicon-sched/issues"
+Changelog = "https://github.com/Hardonian/silicon-sched/blob/main/CHANGELOG.md"
+Releases = "https://github.com/Hardonian/silicon-sched/releases"
+
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5", "mypy>=1.11", "ruff>=0.6"]
 
