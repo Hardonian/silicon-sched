@@ -1,10 +1,15 @@
-"""llama.cpp command generation from a placement receipt.
+"""Command generation from a placement receipt.
 
-Pure function of (receipt, workload, topology): emits exact argv lists and a
-shell-quoted command line for ``llama-server`` / ``llama-cli``, with hard
-refusal for unsupported precision requests and explicit warnings for risky
-configurations (no-AVX-512 CPU offload, long-prompt MTP regression, no-P2P
-layer splits, unified memory).
+Pure functions of (receipt, workload, topology): emit exact argv lists and
+shell-quoted command lines for:
+
+* ``llama-server`` / ``llama-cli`` (engine ``llama``)
+* ``sd-cli`` (engine ``sdcli``) for stable-diffusion.cpp image workloads
+
+Hard refusal for unsupported precision / features / unpermitted offload and
+explicit warnings for risky configurations (no-AVX-512 CPU offload,
+long-prompt MTP regression, no-P2P layer splits, unified memory, unsupported
+FlashAttention preference).
 """
 
 from __future__ import annotations
@@ -18,6 +23,8 @@ from .models import GPUDevice, PlacementReceipt, Topology, Workload
 from .scheduler import DEFAULT_HORIZON_MIN
 
 BINARIES = ("llama-server", "llama-cli")
+ENGINES = ("llama", "sdcli")
+SD_DTYPE_AVOID = ("fp8", "bf16")
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,10 +37,12 @@ class CommandPlan:
     shell_line: str
     warnings: tuple[str, ...]
     refusal_reasons: tuple[str, ...]
+    engine: str = "llama"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
+            "engine": self.engine,
             "mode": self.mode,
             "profile": self.profile,
             "mtp_enabled": self.mtp_enabled,
@@ -78,55 +87,20 @@ def _tensor_split_weights(gpus: list[GPUDevice], horizon_min: float) -> list[flo
     return weights
 
 
-def generate_command(
+def _receipt_refusal_reasons(receipt: PlacementReceipt) -> list[str]:
+    reasons = [
+        str(reason) for entry in receipt.rejected_candidates for reason in entry.get("reasons", [])
+    ]
+    if not reasons and receipt.advice:
+        reasons = [receipt.advice]
+    return reasons
+
+
+def _selected_devices(
     receipt: PlacementReceipt,
     workload: Workload,
     topology: Topology,
-    *,
-    binary: str = "llama-server",
-    model_path: str | None = None,
-    host: str = "127.0.0.1",
-    port: int = 8080,
-    horizon_min: float = DEFAULT_HORIZON_MIN,
-) -> CommandPlan:
-    """Build a llama.cpp command for a placement receipt.
-
-    Returns ``ok=False`` with ``refusal_reasons`` when the workload cannot run
-    safely (rejected placement, unsupported precision/feature, or offload not
-    allowed). Never raises for rejection cases; invalid CLI-level arguments
-    (unknown binary/port) raise ``ValueError``.
-    """
-    if binary not in BINARIES:
-        raise ValueError(f"binary must be one of {BINARIES}, got {binary!r}")
-    if not (1 <= port <= 65535):
-        raise ValueError(f"port must be 1..65535, got {port}")
-    profile = _resolve_prompt_profile(workload)
-
-    def refuse(reasons: list[str]) -> CommandPlan:
-        deduped = list(dict.fromkeys(reason for reason in reasons if reason))
-        if not deduped:
-            deduped = [receipt.advice or "placement rejected"]
-        return CommandPlan(
-            ok=False,
-            mode=binary,
-            profile=profile,
-            mtp_enabled=False,
-            argv=(),
-            shell_line="",
-            warnings=(),
-            refusal_reasons=tuple(deduped),
-        )
-
-    if not receipt.ok or not receipt.selected_uuids:
-        reasons = [
-            str(reason)
-            for entry in receipt.rejected_candidates
-            for reason in entry.get("reasons", [])
-        ]
-        if not reasons and receipt.advice:
-            reasons = [receipt.advice]
-        return refuse(reasons)
-
+) -> tuple[list[GPUDevice], list[str]]:
     selected: list[GPUDevice] = []
     refusal: list[str] = []
     for uuid in receipt.selected_uuids:
@@ -138,6 +112,68 @@ def generate_command(
         compatible, compat_reasons = check_compatibility(gpu, workload)
         if not compatible:
             refusal.extend(compat_reasons)
+    return selected, refusal
+
+
+def _dedupe(reasons: list[str], fallback: str) -> tuple[str, ...]:
+    deduped = list(dict.fromkeys(reason for reason in reasons if reason))
+    if not deduped:
+        deduped = [fallback]
+    return tuple(deduped)
+
+
+def generate_command(
+    receipt: PlacementReceipt,
+    workload: Workload,
+    topology: Topology,
+    *,
+    binary: str = "llama-server",
+    model_path: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    horizon_min: float = DEFAULT_HORIZON_MIN,
+    engine: str = "llama",
+) -> CommandPlan:
+    """Build an engine command for a placement receipt.
+
+    ``engine="llama"`` emits ``llama-server``/``llama-cli`` argv;
+    ``engine="sdcli"`` emits ``sd-cli`` flags for image workloads. Returns
+    ``ok=False`` with ``refusal_reasons`` when the workload cannot run safely
+    (rejected placement, unsupported precision/feature, unpermitted offload).
+    Invalid CLI-level arguments raise ``ValueError``.
+    """
+    if engine not in ENGINES:
+        raise ValueError(f"engine must be one of {ENGINES}, got {engine!r}")
+    if engine == "sdcli":
+        return _generate_sdcli_command(
+            receipt,
+            workload,
+            topology,
+            model_path=model_path,
+        )
+    if binary not in BINARIES:
+        raise ValueError(f"binary must be one of {BINARIES}, got {binary!r}")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"port must be 1..65535, got {port}")
+    profile = _resolve_prompt_profile(workload)
+
+    def refuse(reasons: list[str]) -> CommandPlan:
+        return CommandPlan(
+            ok=False,
+            mode=binary,
+            profile=profile,
+            mtp_enabled=False,
+            argv=(),
+            shell_line="",
+            warnings=(),
+            refusal_reasons=_dedupe(reasons, receipt.advice or "placement rejected"),
+            engine="llama",
+        )
+
+    if not receipt.ok or not receipt.selected_uuids:
+        return refuse(_receipt_refusal_reasons(receipt))
+
+    selected, refusal = _selected_devices(receipt, workload, topology)
     our_offload = receipt.mode == "gpu_plus_ram_offload"
     if our_offload and not workload.allow_cpu_offload:
         refusal.append("placement requires CPU offload but workload.allow_cpu_offload is false")
@@ -178,8 +214,27 @@ def generate_command(
 
     argv += ["--cache-type-k", workload.cache_type_k, "--cache-type-v", workload.cache_type_v]
 
+    flash_supported: list[bool] = []
+    for gpu in selected:
+        capability = capability_for(gpu.compute_cap, gpu.vendor)
+        flash_supported.append(capability is not None and capability.flash_attn)
+    all_flash_supported = bool(selected) and all(flash_supported)
     if workload.requires_flash_attn:
-        argv += ["--flash-attn"]
+        argv += ["--flash-attn", "on"]
+    elif workload.prefer_flash_attn:
+        if all_flash_supported:
+            argv += ["--flash-attn", "on"]
+        else:
+            unsupported = [
+                gpu.name
+                for gpu, supported in zip(selected, flash_supported, strict=True)
+                if not supported
+            ]
+            warnings.append(
+                "FlashAttention requested (prefer_flash_attn) but not supported by "
+                f"{', '.join(unsupported)}; --flash-attn omitted — q8_0 KV cache keeps "
+                "long-context VRAM lower."
+            )
 
     mtp_enabled = False
     if profile == "short":
@@ -228,4 +283,90 @@ def generate_command(
         shell_line=shlex.join(argv_tuple),
         warnings=tuple(warnings),
         refusal_reasons=(),
+        engine="llama",
+    )
+
+
+def _generate_sdcli_command(
+    receipt: PlacementReceipt,
+    workload: Workload,
+    topology: Topology,
+    *,
+    model_path: str | None = None,
+) -> CommandPlan:
+    """Emit ``sd-cli`` flags (stable-diffusion.cpp) for image workloads."""
+    profile = _resolve_prompt_profile(workload)
+
+    def refuse(reasons: list[str]) -> CommandPlan:
+        return CommandPlan(
+            ok=False,
+            mode="sd-cli",
+            profile=profile,
+            mtp_enabled=False,
+            argv=(),
+            shell_line="",
+            warnings=(),
+            refusal_reasons=_dedupe(reasons, receipt.advice or "placement rejected"),
+            engine="sdcli",
+        )
+
+    if not receipt.ok or not receipt.selected_uuids:
+        return refuse(_receipt_refusal_reasons(receipt))
+    if workload.kind != "image":
+        return refuse(
+            [
+                f"sdcli engine supports image workloads only (kind='image'), got kind={workload.kind!r}"
+            ]
+        )
+    if receipt.mode == "gpu_plus_ram_offload":
+        return refuse(["sdcli engine does not support GPU+RAM offload placements"])
+
+    selected, refusal = _selected_devices(receipt, workload, topology)
+    warnings: list[str] = []
+    for gpu in selected:
+        capability = capability_for(gpu.compute_cap, gpu.vendor)
+        for dtype in workload.requires_dtypes:
+            if dtype in SD_DTYPE_AVOID and (capability is None or dtype not in capability.dtypes):
+                refusal.append(
+                    f"sd-cli: avoid {dtype} on {gpu.name} "
+                    f"({gpu.vendor} {gpu.compute_cap}); use fp16 or quantized weights"
+                )
+        if (
+            gpu.vendor == "nvidia"
+            and capability is not None
+            and capability.compute_cap in ("6.1", "7.0", "7.5")
+        ):
+            warnings.append(
+                "sd-cli: Pascal/Volta selected — use fp16 or quantized weights; "
+                "avoid fp8/bf16 (not natively supported on this silicon)."
+            )
+    if refusal:
+        return refuse(refusal)
+
+    argv: list[str] = [
+        "sd-cli",
+        "-m",
+        model_path or workload.model_path,
+        "--width",
+        str(workload.image_width),
+        "--height",
+        str(workload.image_height),
+        "--steps",
+        str(workload.image_steps),
+        "--cfg-scale",
+        f"{workload.image_cfg_scale:g}",
+        "-o",
+        workload.image_output,
+    ]
+    argv_tuple = tuple(argv)
+    return CommandPlan(
+        ok=True,
+        mode="sd-cli",
+        profile=profile,
+        mtp_enabled=False,
+        argv=argv_tuple,
+        shell_line=shlex.join(argv_tuple),
+        warnings=tuple(warnings),
+        refusal_reasons=(),
+        engine="sdcli",
     )

@@ -343,6 +343,14 @@ class Workload:
     cache_type_k: str = "f16"
     cache_type_v: str = "f16"
     n_cpu_moe: int = 0
+    prefer_flash_attn: bool = False
+    kv_cache_vram_mib: int = 0
+    compute_buffer_mib: int = 0
+    image_width: int = 1024
+    image_height: int = 1024
+    image_steps: int = 25
+    image_cfg_scale: float = 6.5
+    image_output: str = "output.png"
 
     def __post_init__(self) -> None:
         if not self.id.strip():
@@ -378,6 +386,18 @@ class Workload:
             raise ValueError("Workload: ctx_size must be > 0")
         if self.n_cpu_moe < 0:
             raise ValueError("Workload: n_cpu_moe must be >= 0")
+        if self.kv_cache_vram_mib < 0:
+            raise ValueError("Workload: kv_cache_vram_mib must be >= 0")
+        if self.compute_buffer_mib < 0:
+            raise ValueError("Workload: compute_buffer_mib must be >= 0")
+        if self.image_width <= 0 or self.image_height <= 0:
+            raise ValueError("Workload: image_width and image_height must be > 0")
+        if self.image_steps <= 0:
+            raise ValueError("Workload: image_steps must be > 0")
+        if self.image_cfg_scale <= 0:
+            raise ValueError("Workload: image_cfg_scale must be > 0")
+        if not self.image_output.strip():
+            raise ValueError("Workload: image_output must not be empty")
         if not self.model_path.strip():
             raise ValueError("Workload: model_path must not be empty")
         profile = self.prompt_profile.strip().lower()
@@ -425,6 +445,14 @@ class Workload:
             cache_type_k=_as_str(data.get("cache_type_k", "f16"), "cache_type_k"),
             cache_type_v=_as_str(data.get("cache_type_v", "f16"), "cache_type_v"),
             n_cpu_moe=_as_int(data.get("n_cpu_moe", 0), "n_cpu_moe"),
+            prefer_flash_attn=_as_bool(data.get("prefer_flash_attn", False), "prefer_flash_attn"),
+            kv_cache_vram_mib=_as_int(data.get("kv_cache_vram_mib", 0), "kv_cache_vram_mib"),
+            compute_buffer_mib=_as_int(data.get("compute_buffer_mib", 0), "compute_buffer_mib"),
+            image_width=_as_int(data.get("image_width", 1024), "image_width"),
+            image_height=_as_int(data.get("image_height", 1024), "image_height"),
+            image_steps=_as_int(data.get("image_steps", 25), "image_steps"),
+            image_cfg_scale=_as_float(data.get("image_cfg_scale", 6.5), "image_cfg_scale"),
+            image_output=_as_str(data.get("image_output", "output.png"), "image_output"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -448,6 +476,14 @@ class Workload:
             "cache_type_k": self.cache_type_k,
             "cache_type_v": self.cache_type_v,
             "n_cpu_moe": self.n_cpu_moe,
+            "prefer_flash_attn": self.prefer_flash_attn,
+            "kv_cache_vram_mib": self.kv_cache_vram_mib,
+            "compute_buffer_mib": self.compute_buffer_mib,
+            "image_width": self.image_width,
+            "image_height": self.image_height,
+            "image_steps": self.image_steps,
+            "image_cfg_scale": self.image_cfg_scale,
+            "image_output": self.image_output,
         }
 
 

@@ -1,0 +1,18 @@
+{
+  "id": "multi-gpu-split",
+  "kind": "llm",
+  "priority": "background",
+  "vram_required_mib": 48000,
+  "requires_dtypes": ["fp16"],
+  "requires_flash_attn": false,
+  "allow_multi_gpu": true,
+  "allow_cpu_offload": false,
+  "preferred_mem_class": "hbm",
+  "max_temp_c": 85.0,
+  "kv_cache_ram_gb": 16.0,
+  "ttl_s": 1800,
+  "ctx_size": 8192,
+  "model_path": "models/multi-gpu-llm.gguf",
+  "prompt_profile": "none",
+  "tags": ["multi-gpu", "layer-split"]
+}

@@ -187,6 +187,20 @@ def _evaluate_gpu(
     return candidate, []
 
 
+def evaluate_device(
+    gpu: GPUDevice,
+    workload: Workload,
+    reserved_mib: int,
+    horizon_min: float = DEFAULT_HORIZON_MIN,
+) -> tuple[_Candidate | None, list[str]]:
+    """Public wrapper around the hard filter + scoring for one device.
+
+    Used by explainability / simulation so every device gets the same exact
+    eligibility reasons and score components as the solver.
+    """
+    return _evaluate_gpu(gpu, workload, reserved_mib, horizon_min)
+
+
 def _pick_best(candidates: Sequence[_Candidate]) -> _Candidate:
     return min(candidates, key=lambda cand: (-cand.score, cand.gpu.uuid))
 

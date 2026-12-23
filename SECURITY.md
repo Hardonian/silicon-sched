@@ -43,6 +43,14 @@ Security-relevant properties that are in scope and tested:
   secrets. `calibrate` is read-only and never edits configs or cooldown files.
 - **Config files are data, not code.** TOML is parsed with `tomllib` and a
   strict schema; unknown keys and unknown device uuids are rejected.
+- **Read-only HTTP planning endpoints.** `/v1/plan` (GET query params or POST
+  JSON) and `/v1/leases` only read the store; they never write leases, reap,
+  or touch the cooldown file. Query parameters are allow-listed (`preset`,
+  `workload`) and no endpoint reads arbitrary filesystem paths.
+- **Tag release workflow is injection-safe.** `.github/workflows/release.yml`
+  passes `github.ref_name` via `env:` (never interpolated into a shell/Python
+  program), pins every action to a 40-character commit SHA, and declares
+  `permissions: contents: read`. No publishing secrets are used.
 - **Bounded request bodies.** The HTTP API reads at most 1 MiB per request.
 - **Owner-only state files.** Lease store, cooldown file, and lock file are
   written with mode `0600` on POSIX systems, and store writes are atomic

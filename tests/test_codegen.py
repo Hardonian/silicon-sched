@@ -18,6 +18,8 @@ from silicon_sched.profiles import get_preset
 from silicon_sched.scheduler import plan_placement
 
 FRANKENSTEIN = str(EXAMPLES / "frankenstein_3gpu_no_p2p.json")
+MULTIGPU = str(EXAMPLES / "multi_gpu_hetero_no_p2p.json")
+MULTI_GPU_SPLIT = str(EXAMPLES / "workloads" / "multi-gpu-split.json")
 IMAGE_WORKLOAD = str(EXAMPLES / "workloads" / "image-gguf.json")
 FP8_WORKLOAD = str(EXAMPLES / "workloads" / "fp8-llm.json")
 
@@ -61,13 +63,28 @@ def test_agent_64k_command_long_prompt_mtp_off(frank: Topology) -> None:
     assert _arg_after(command.argv, "--n-gpu-layers") == "999"
     assert _arg_after(command.argv, "--host") == "127.0.0.1"
     assert _arg_after(command.argv, "--port") == "8080"
-    assert _arg_after(command.argv, "--cache-type-k") == "f16"
-    assert _arg_after(command.argv, "--cache-type-v") == "f16"
+    assert _arg_after(command.argv, "--cache-type-k") == "q8_0"
+    assert _arg_after(command.argv, "--cache-type-v") == "q8_0"
     assert _arg_after(command.argv, "--cache-ram") == "16384"
     assert "--spec-type" not in command.argv
     assert "--flash-attn" not in command.argv
     assert any("PP regression" in warning for warning in command.warnings)
+    assert any("FlashAttention requested" in warning for warning in command.warnings)
     assert shlex.split(command.shell_line) == list(command.argv)
+
+
+def test_agent_64k_emits_flash_attn_on_when_silicon_supports_it() -> None:
+    topology = load_topology(MULTIGPU)
+    workload = get_preset("agent-64k")
+    receipt = _receipt_for(topology, workload)
+    assert receipt.selected_uuids == ("GPU-synth-ada-24g",)
+    command = generate_command(receipt, workload, topology)
+    assert command.ok is True
+    assert _arg_after(command.argv, "--cache-type-k") == "q8_0"
+    assert _arg_after(command.argv, "--cache-type-v") == "q8_0"
+    assert _arg_after(command.argv, "--flash-attn") == "on"
+    assert not any("FlashAttention requested" in warning for warning in command.warnings)
+    assert any("PP regression" in warning for warning in command.warnings)
 
 
 def test_coding_fast_mtp_enables_spec_type(frank: Topology) -> None:
@@ -138,7 +155,162 @@ def test_flash_attn_emitted_when_requested_and_supported() -> None:
     assert receipt.ok is True
     command = generate_command(receipt, workload, topology)
     assert command.ok is True
-    assert "--flash-attn" in command.argv
+    assert _arg_after(command.argv, "--flash-attn") == "on"
+
+
+def test_multi_gpu_hetero_three_way_split_cli() -> None:
+    topology = load_topology(MULTIGPU)
+    workload = Workload.from_dict(json.loads(Path(MULTI_GPU_SPLIT).read_text(encoding="utf-8")))
+    receipt = _receipt_for(topology, workload)
+    assert receipt.ok is True
+    assert receipt.mode == "multi_gpu_split"
+    assert len(receipt.selected_uuids) == 3
+    command = generate_command(receipt, workload, topology)
+    assert command.ok is True
+    assert _arg_after(command.argv, "--split-mode") == "layer"
+    ratios_raw = _arg_after(command.argv, "--tensor-split").split(",")
+    assert len(ratios_raw) == 3
+    ratios = [float(item) for item in ratios_raw]
+    assert sum(ratios) == pytest.approx(1.0, abs=0.003)
+    # Thermal/headroom-weighted: Ada (most usable VRAM x headroom) > P40 > RTX 3060.
+    relative = {uuid: ratios[index] for index, uuid in enumerate(receipt.selected_uuids)}
+    assert relative["GPU-synth-ada-24g"] > relative["GPU-synth-p40-24g"]
+    assert relative["GPU-synth-p40-24g"] > relative["GPU-synth-rtx3060-12g"]
+    assert any("P2P" in warning or "PCIe" in warning for warning in command.warnings)
+
+
+def test_cli_emit_cmd_multi_gpu_split_json(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    store = str(tmp_path / "state" / "leases.json")
+    code = main(
+        [
+            "emit-cmd",
+            MULTI_GPU_SPLIT,
+            "--topology",
+            MULTIGPU,
+            "--store",
+            store,
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert payload["placement_mode"] == "multi_gpu_split"
+    argv = payload["argv"]
+    assert _arg_after(tuple(argv), "--split-mode") == "layer"
+    assert len(_arg_after(tuple(argv), "--tensor-split").split(",")) == 3
+
+
+def test_sdcli_engine_image_flags_and_pascal_warning(frank: Topology) -> None:
+    workload = get_preset("image-gguf-safe")
+    receipt = _receipt_for(frank, workload)
+    assert receipt.selected_uuids == ("GPU-synth-p40-24g",)
+    command = generate_command(receipt, workload, frank, engine="sdcli")
+    assert command.ok is True
+    assert command.engine == "sdcli"
+    assert command.mode == "sd-cli"
+    assert command.argv[0] == "sd-cli"
+    assert _arg_after(command.argv, "-m") == "models/image-gguf.gguf"
+    assert _arg_after(command.argv, "--width") == "1024"
+    assert _arg_after(command.argv, "--height") == "1024"
+    assert _arg_after(command.argv, "--steps") == "25"
+    assert _arg_after(command.argv, "--cfg-scale") == "6.5"
+    assert _arg_after(command.argv, "-o") == "output.png"
+    assert "--host" not in command.argv and "--ctx-size" not in command.argv
+    assert any(
+        "Pascal/Volta" in warning and "avoid fp8/bf16" in warning for warning in command.warnings
+    )
+
+
+def test_sdcli_refuses_fp8_bf16_on_pascal_and_volta(frank: Topology) -> None:
+    fp8_image = make_workload(
+        id="sd-fp8", kind="image", vram_required_mib=4000, requires_dtypes=["fp8"]
+    )
+    forced_p40 = _forced_receipt("GPU-synth-p40-24g")
+    refused = generate_command(forced_p40, fp8_image, frank, engine="sdcli")
+    assert refused.ok is False
+    assert refused.mode == "sd-cli"
+    assert any("avoid fp8" in reason for reason in refused.refusal_reasons)
+
+    bf16_image = make_workload(
+        id="sd-bf16", kind="image", vram_required_mib=4000, requires_dtypes=["bf16"]
+    )
+    forced_v100 = _forced_receipt("GPU-synth-v100-16g")
+    refused = generate_command(forced_v100, bf16_image, frank, engine="sdcli")
+    assert refused.ok is False
+    assert any("avoid bf16" in reason for reason in refused.refusal_reasons)
+
+
+def test_sdcli_refuses_non_image_workloads_and_bad_engine(frank: Topology) -> None:
+    workload = get_preset("agent-64k")
+    receipt = _receipt_for(frank, workload)
+    refused = generate_command(receipt, workload, frank, engine="sdcli")
+    assert refused.ok is False
+    assert any("image workloads only" in reason for reason in refused.refusal_reasons)
+    with pytest.raises(ValueError, match="engine"):
+        generate_command(receipt, workload, frank, engine="vllm")
+
+
+def test_cli_emit_cmd_sdcli_and_refusal(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    store = str(tmp_path / "state" / "leases.json")
+    code = main(
+        [
+            "emit-cmd",
+            "image-gguf-safe",
+            "--topology",
+            FRANKENSTEIN,
+            "--store",
+            store,
+            "--engine",
+            "sdcli",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    payload = json.loads(captured.out)
+    assert payload["engine"] == "sdcli"
+    assert payload["mode"] == "sd-cli"
+    assert "--width" in payload["argv"]
+    assert any("Pascal/Volta" in warning for warning in payload["warnings"])
+
+    code = main(
+        [
+            "emit-cmd",
+            "coding-fast-mtp",
+            "--topology",
+            FRANKENSTEIN,
+            "--store",
+            store,
+            "--engine",
+            "sdcli",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "REFUSED" in captured.err
+    assert "image workloads only" in captured.err
+
+    code = main(
+        [
+            "plan",
+            "image-gguf-safe",
+            "--topology",
+            FRANKENSTEIN,
+            "--store",
+            store,
+            "--emit-cmd",
+            "--engine",
+            "sdcli",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert json.loads(captured.out)["command"]["mode"] == "sd-cli"
 
 
 def test_hard_refusal_fp8_on_non_fp8_silicon(frank: Topology) -> None:

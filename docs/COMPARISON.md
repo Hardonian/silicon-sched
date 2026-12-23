@@ -75,6 +75,20 @@ M1–M4 (unified memory). Probe coverage includes `rocm-smi`, `xpu-smi`, and
 Apple `sysctl`/`system_profiler` when present; missing tools are skipped
 gracefully.
 
+## v0.3 additions
+
+- `explain` exposes every score component and the VRAM budget behind a
+  placement, so "why not the P40?" has a numeric answer instead of a guess.
+- `simulate` demonstrates thermal backoff, lease contention, and cooldown
+  preservation on synthetic hardware without a real multi-GPU rig.
+- `emit-cmd --engine sdcli` covers stable-diffusion.cpp image workloads with
+  resolution/steps/cfg-scale flags and Pascal/Volta FP8/BF16 refusals.
+- `serve` adds read-only `/v1/*` endpoints (`/healthz`, `/v1/topology`,
+  `/v1/leases`, `/v1/plan`) for dashboards and shell wrappers without
+  mutating leases or cooldowns.
+- `scripts/verify_package.sh` and `.github/workflows/release.yml` provide a
+  reproducible wheel/sdist build with checksums and a fresh-venv smoke test.
+
 ## Design trade-offs
 
 - **File-based lease store instead of a daemon.** No service to babysit, no

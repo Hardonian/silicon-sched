@@ -2,6 +2,66 @@
 
 All notable changes to this project are documented here.
 
+## [0.3.0] - 2026-12-23
+
+### Added
+
+- **`explain` command** (`explain.py`): per-device score components (bandwidth
+  score + tier, capacity, tensor/HBM, display, thermal headroom/slope), P2P
+  penalty on splits, predicted VRAM budget (weights + KV cache + compute
+  buffer + reserve; heuristic or explicit workload overrides), exact rejection
+  reasons per device, and advice. Human text and `--json`.
+- **`simulate` command** (`simulate.py`): deterministic synthetic multi-job
+  queue run through a real `LeaseManager` on an ephemeral store with a
+  deterministic clock and lease ids. Proves thermal backoff rerouting, lease
+  contention rejection, FP8 hard guard, MoE GPU+RAM offload with no-AVX-512
+  advisory, and cooldown preservation through every rejected admission;
+  transcripts record the thermal trajectory; `--json`.
+- **`sd-cli` command engine**: `emit-cmd` / `plan --emit-cmd` accept
+  `--engine {llama,sdcli}`. Image workloads emit
+  `sd-cli -m <model> --width --height --steps --cfg-scale -o`; FP8/BF16
+  requests are refused on Pascal/Volta with explicit `avoid` reasons and
+  Pascal/Volta selections warn. `CommandPlan` gains an `engine` field.
+- **Loopback `/v1/*` HTTP API**: `GET /healthz`, `GET /v1/topology`,
+  `GET /v1/leases`, `GET`/`POST /v1/plan` (GET accepts `?preset=` or
+  `?workload=<json>`; POST takes workload JSON) returning the placement
+  receipt plus an exit-equivalent `exit_code` (0 ok, 2 rejected, 4 bad input,
+  1 store error) with strict query/body validation and 400 responses. Legacy
+  `/health`, `/status`, `/plan` remain compatible. Default `serve` port is now
+  `11490`.
+- **Release packaging**: `scripts/verify_package.sh` (wheel + sdist,
+  SHA256SUMS, fresh-venv install smoke of `--help`/`--version`/`demo`),
+  `.github/workflows/release.yml` (on `v*` tags: tag/version check, build,
+  checksums, smoke install, pinned artifact upload; `contents: read`,
+  concurrency, timeout, no PyPI publish), `docs/RELEASE_NOTES_v0.3.0.md`,
+  packaging tests.
+- **Multi-GPU fixture**: `examples/multi_gpu_hetero_no_p2p.json` (Ada 24G +
+  P40 24G + RTX 3060 12G, no P2P, uneven VRAM/temps) and
+  `examples/workloads/multi-gpu-split.json` (48 GiB → 3-way layer split with
+  thermal/headroom-weighted tensor split).
+- Optional workload fields `prefer_flash_attn`, `kv_cache_vram_mib`,
+  `compute_buffer_mib`, `image_width/height/steps/cfg_scale/output`.
+
+### Changed
+
+- `agent-64k` preset now defaults to `q8_0` KV cache and sets
+  `prefer_flash_attn=True`: `--flash-attn on` is emitted only when every
+  selected GPU has a verified FlashAttention baseline, otherwise omitted with
+  a warning; `requires_flash_attn` now emits `--flash-attn on` (explicit
+  value).
+- `image-gguf-safe` carries explicit `sd-cli` defaults (1024×1024, 25 steps,
+  cfg 6.5, `output.png`).
+- `probe` masking also replaces PCI addresses with `masked` in default
+  output (previously only device ids were masked).
+- README/CHANGELOG/CONTRIBUTING/SECURITY/ARCHITECTURE/COMPARISON updated for
+  v0.3.0.
+
+### Preserved
+
+- Failed-Admission Cooldown Invariant, flock exclusivity, dead-PID/TTL lease
+  reaping, runner SIGTERM→SIGKILL cleanup, loopback-only API guard,
+  telemetry read-only summary, and all 0.1.x/0.2.x tests.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

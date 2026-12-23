@@ -18,12 +18,11 @@ excluded = false              # true removes the device from the topology
 
 from __future__ import annotations
 
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
-
-import tomllib
 
 from .models import Topology
 from .profiles import PRESET_NAMES

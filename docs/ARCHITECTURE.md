@@ -238,3 +238,60 @@ Handled errors with `--json` emit `{"ok": false, "exit_code": n, "error": ...}`
 on stderr. `LeaseManager.acquire(..., wait_timeout_s=...)` raises
 `LeaseBusyError` when the store lock cannot be taken in time (exit 3); failed
 admission still never touches the cooldown file.
+
+## v0.3 extensions
+
+### Command generation (`codegen.py`)
+
+- `CommandPlan` gains `engine` (`"llama"` or `"sdcli"`). `engine="sdcli"`
+  emits `sd-cli -m <model> --width W --height H --steps N --cfg-scale C -o O`
+  for `kind="image"` workloads only; non-image workloads, GPU+RAM offload
+  placements, and FP8/BF16 requests on silicon lacking them are refused with
+  explicit reasons. Pascal/Volta selections carry an avoid-fp8/bf16 warning.
+- FlashAttention: `requires_flash_attn=True` emits `--flash-attn on`;
+  `prefer_flash_attn=True` (used by `agent-64k`) emits `--flash-attn on` only
+  when every selected GPU has a verified FlashAttention baseline, otherwise
+  omits it with a warning. `agent-64k` defaults to q8_0 KV cache.
+
+### Explainability (`explain.py`)
+
+- `build_explanation(topology, workload, active_leases, horizon_min=...)` calls
+  `plan_placement` for the receipt and `scheduler.evaluate_device(...)` for
+  each GPU so scores/reasons match the solver exactly. Output includes per-GPU
+  status/eligibility/score/components/bandwidth tier/thermal projection/
+  rejection reasons, P2P penalty, VRAM budget and advice.
+- `compute_vram_budget` = weights + KV cache + compute buffer + reserve;
+  heuristic (5% compute buffer, 20% KV cache for LLM/MoE, 0 for image) unless
+  `workload.compute_buffer_mib` / `kv_cache_vram_mib` are set.
+
+### Simulation (`simulate.py`)
+
+- `run_simulation()` builds synthetic topology fixtures, writes an ephemeral
+  lease store in a temporary directory with a deterministic clock and lease id
+  factory, and steps: image warmup (healthy release), long agent-64k (heats
+  V100), thermal-backoff agent-64k (V100 rejected by ceiling; reroutes to
+  P40), image hold (heats P40), contention agent-64k rejection, FP8 hard-guard
+  rejection, MoE GPU+RAM offload on the remaining GPU, cleanup releases.
+  Every rejected step snapshots cooldown bytes/mtime_ns/inode before/after
+  and asserts equality. Output is byte-for-byte deterministic across runs and
+  never includes the ephemeral store path.
+
+### HTTP v1 endpoints (`api.py`)
+
+- `GET /healthz`, `/v1/topology`, `/v1/leases`, `/v1/plan`.
+- `POST /v1/plan`. Plan responses include receipt fields plus `exit_code`
+  (0 admitted, 2 rejected); malformed input → HTTP 400 with `exit_code: 4`;
+  store errors → 500 `exit_code: 1`; unknown routes → 404 `exit_code: 4`.
+- GET `/v1/plan` accepts exactly one of `?preset=<built-in name>` or
+  `?workload=<JSON>`; unknown/repeated parameters are rejected. All endpoints
+  are read-only and loopback-only unless `--allow-non-loopback`.
+
+### Packaging & release
+
+- `scripts/verify_package.sh` builds wheel + sdist, writes `SHA256SUMS.txt`,
+  installs the wheel to a fresh temp venv, and smoke-tests `--help`,
+  `--version`, `demo`.
+- `.github/workflows/release.yml` triggers on `v*` tags, verifies tag ==
+  `v{__version__}`, builds, checksums, runs the install smoke test, and
+  uploads artifacts with pinned actions, `contents: read`, concurrency, and a
+  15-minute timeout.

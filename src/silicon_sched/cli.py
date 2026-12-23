@@ -26,6 +26,7 @@ from .api import LOOPBACK_HOSTS, make_server
 from .codegen import CommandPlan, generate_command
 from .config import Config, ConfigError, apply_config, load_config
 from .demo import format_demo, run_demo
+from .explain import build_explanation, format_explanation
 from .lease import (
     DEFAULT_STORE_PATH,
     LeaseBusyError,
@@ -39,6 +40,7 @@ from .probe import ProbeError, load_topology, load_workload, probe_live
 from .profiles import PRESET_NAMES, get_preset
 from .runner import default_telemetry, run_supervised
 from .scheduler import DEFAULT_HORIZON_MIN, plan_placement
+from .simulate import format_simulation, run_simulation
 from .telemetry import TelemetryRecorder, device_alias, read_records, summarize_telemetry
 
 EXIT_OK = 0
@@ -242,6 +244,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             topology,
             model_path=args.model,
             horizon_min=horizon,
+            engine=args.engine,
         )
     if args.json:
         payload = receipt.to_dict()
@@ -280,6 +283,7 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         horizon_min=horizon,
+        engine=args.engine,
     )
     if args.json:
         payload = {
@@ -478,6 +482,33 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     return EXIT_OK if report["ok"] else EXIT_ERROR
 
 
+def _cmd_explain(args: argparse.Namespace) -> int:
+    config = _optional_config(args)
+    workload = _resolve_workload(args.workload, config)
+    topology = _resolve_topology(args.topology, config)
+    manager = LeaseManager(_resolve_store(args, config))
+    data = build_explanation(
+        topology,
+        workload,
+        manager.active_leases(),
+        horizon_min=_horizon_min(config),
+    )
+    if args.json:
+        print(_json_dump(data))
+    else:
+        print(format_explanation(data))
+    return EXIT_OK if bool(data["ok"]) else EXIT_DENIED
+
+
+def _cmd_simulate(args: argparse.Namespace) -> int:
+    report = run_simulation()
+    if args.json:
+        print(_json_dump(report))
+    else:
+        print(format_simulation(report))
+    return EXIT_OK if bool(report["ok"]) else EXIT_ERROR
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     config = _optional_config(args)
     topology = _resolve_topology(args.topology, config)
@@ -488,6 +519,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         topology,
         manager,
         allow_non_loopback=bool(args.allow_non_loopback),
+        horizon_min=_horizon_min(config),
     )
     raw_host = server.server_address[0]
     bind_host = (
@@ -557,16 +589,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--emit-cmd", action="store_true", help="also emit a llama.cpp command for the placement"
     )
     plan.add_argument("--model", metavar="PATH", default=None, help="model path for --emit-cmd")
+    plan.add_argument(
+        "--engine",
+        choices=["llama", "sdcli"],
+        default="llama",
+        help="command engine for --emit-cmd (default: llama)",
+    )
 
-    emit = sub.add_parser("emit-cmd", help="emit a llama.cpp command for a workload")
+    emit = sub.add_parser("emit-cmd", help="emit a llama.cpp / sd-cli command for a workload")
     _add_workload_arg(emit)
     emit.add_argument("--topology", metavar="FILE")
     _add_store_args(emit)
     emit.add_argument("--model", metavar="PATH", default=None)
     emit.add_argument("--binary", choices=["llama-server", "llama-cli"], default="llama-server")
+    emit.add_argument(
+        "--engine",
+        choices=["llama", "sdcli"],
+        default="llama",
+        help="llama = llama-server/llama-cli (default); sdcli = sd-cli for image workloads",
+    )
     emit.add_argument("--host", default="127.0.0.1")
     emit.add_argument("--port", type=int, default=8080)
     emit.add_argument("--json", action="store_true")
+
+    explain = sub.add_parser(
+        "explain", help="explain a placement: per-device scores, rejections, VRAM budget"
+    )
+    _add_workload_arg(explain)
+    explain.add_argument("--topology", metavar="FILE", help="topology file (default: live probe)")
+    _add_store_args(explain)
+    explain.add_argument("--json", action="store_true")
+
+    simulate = sub.add_parser(
+        "simulate", help="step a synthetic multi-job queue to prove thermal/lease/cooldown rules"
+    )
+    simulate.add_argument("--json", action="store_true")
 
     lease = sub.add_parser("lease", help="inspect or manage GPU leases")
     lease_sub = lease.add_subparsers(dest="lease_action", required=True)
@@ -638,7 +695,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve = sub.add_parser("serve", help="serve the loopback-only HTTP API")
     serve.add_argument("--host", default="127.0.0.1")
-    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--port", type=int, default=11490)
     serve.add_argument("--topology", metavar="FILE")
     _add_store_args(serve)
     serve.add_argument(
@@ -659,6 +716,8 @@ _HANDLERS = {
     "calibrate": _cmd_calibrate,
     "stats": _cmd_calibrate,
     "demo": _cmd_demo,
+    "explain": _cmd_explain,
+    "simulate": _cmd_simulate,
     "serve": _cmd_serve,
 }
 

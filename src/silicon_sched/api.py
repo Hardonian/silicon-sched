@@ -1,13 +1,24 @@
-"""Loopback-only stdlib HTTP API.
+"""Loopback-only stdlib HTTP server.
 
-Endpoints:
+Legacy endpoints:
 
-* ``GET /health``  -> service health
-* ``GET /status``  -> topology summary + lease store snapshot
-* ``POST /plan``   -> workload JSON in, ``PlacementReceipt`` JSON out
+* ``GET /health``   -> service health
+* ``GET /status``   -> topology summary + lease store snapshot
+* ``POST /plan``    -> workload JSON in, ``PlacementReceipt`` JSON out
 
-There is no code path from HTTP input to process execution: unknown workload
-fields (including anything resembling a command) are rejected with ``400``.
+v0.3 read-only endpoints:
+
+* ``GET /healthz``      -> service health (alias of ``/health``)
+* ``GET /v1/topology``  -> full topology JSON
+* ``GET /v1/leases``    -> lease store snapshot (read-only, no reaping)
+* ``GET /v1/plan``      -> dry-run placement from ``?preset=`` or ``?workload=`` JSON
+* ``POST /v1/plan``     -> dry-run placement from workload JSON body
+
+Every plan endpoint returns the placement receipt plus an exit-equivalent
+status (``exit_code``: 0 admitted, 2 rejected, 4 malformed input, 1 store
+error) and never mutates the lease store or cooldown file. There is no code
+path from HTTP input to process execution: unknown workload fields (including
+anything resembling a command) are rejected with ``400``.
 """
 
 from __future__ import annotations
@@ -17,15 +28,24 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .lease import LeaseError, LeaseManager
-from .models import Topology, Workload
+from .models import PlacementReceipt, Topology, Workload
+from .profiles import get_preset
 from .scheduler import DEFAULT_HORIZON_MIN, plan_placement
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_BODY_BYTES = 1 << 20
+EXIT_OK = 0
+EXIT_STORE_ERROR = 1
+EXIT_REJECTED = 2
+EXIT_INPUT_ERROR = 4
+
+
+class _InputError(ValueError):
+    """Malformed HTTP input (maps to 400 / exit_code 4)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +70,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _error(self, http_status: int, exit_code: int, message: str) -> None:
+        self._respond(http_status, {"ok": False, "exit_code": exit_code, "error": message})
+
+    def _health_payload(self) -> dict[str, Any]:
+        return {"ok": True, "service": "silicon-sched", "version": __version__}
 
     def _status_payload(self) -> dict[str, Any]:
         topology = self.ctx.topology
@@ -79,54 +105,128 @@ class _Handler(BaseHTTPRequestHandler):
             "leases": self.ctx.manager.status(),
         }
 
+    def _plan_receipt(self, workload: Workload) -> PlacementReceipt:
+        active = self.ctx.manager.active_leases()
+        return plan_placement(self.ctx.topology, workload, active, horizon_min=self.ctx.horizon_min)
+
+    def _plan_payload(self, workload: Workload) -> dict[str, Any]:
+        receipt = self._plan_receipt(workload)
+        payload = receipt.to_dict()
+        payload["ok"] = receipt.ok
+        payload["exit_code"] = EXIT_OK if receipt.ok else EXIT_REJECTED
+        return payload
+
     def do_GET(self) -> None:
-        path = urlparse(self.path).path.rstrip("/") or "/"
-        if path == "/health":
-            self._respond(200, {"ok": True, "service": "silicon-sched", "version": __version__})
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        if path in ("/health", "/healthz"):
+            self._respond(200, self._health_payload())
             return
         if path == "/status":
             try:
                 payload = self._status_payload()
             except LeaseError as exc:
-                self._respond(500, {"ok": False, "error": str(exc)})
+                self._error(500, EXIT_STORE_ERROR, str(exc))
                 return
             self._respond(200, payload)
             return
-        self._respond(404, {"ok": False, "error": f"not found: {path}"})
-
-    def do_POST(self) -> None:
-        path = urlparse(self.path).path.rstrip("/") or "/"
-        if path != "/plan":
-            self._respond(404, {"ok": False, "error": f"not found: {path}"})
-            return
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self._respond(400, {"ok": False, "error": "invalid Content-Length"})
-            return
-        if length <= 0 or length > MAX_BODY_BYTES:
+        if path == "/v1/topology":
             self._respond(
-                400, {"ok": False, "error": f"body must be 1..{MAX_BODY_BYTES} bytes of JSON"}
+                200,
+                {
+                    "ok": True,
+                    "service": "silicon-sched",
+                    "version": __version__,
+                    "topology": self.ctx.topology.to_dict(),
+                },
             )
             return
+        if path == "/v1/leases":
+            try:
+                status = self.ctx.manager.status()
+            except LeaseError as exc:
+                self._error(500, EXIT_STORE_ERROR, str(exc))
+                return
+            self._respond(200, {"ok": True, **status})
+            return
+        if path == "/v1/plan":
+            try:
+                workload = self._workload_from_query(parse_qs(parsed.query))
+            except _InputError as exc:
+                self._error(400, EXIT_INPUT_ERROR, str(exc))
+                return
+            try:
+                payload = self._plan_payload(workload)
+            except LeaseError as exc:
+                self._error(500, EXIT_STORE_ERROR, str(exc))
+                return
+            self._respond(200, payload)
+            return
+        self._error(404, EXIT_INPUT_ERROR, f"not found: {path}")
+
+    def _workload_from_query(self, query: Mapping[str, list[str]]) -> Workload:
+        unknown = sorted(set(query) - {"preset", "workload"})
+        if unknown:
+            raise _InputError(f"unknown query parameter(s): {', '.join(unknown)}")
+        presets = query.get("preset", [])
+        workloads = query.get("workload", [])
+        if len(presets) > 1 or len(workloads) > 1:
+            raise _InputError("provide each query parameter at most once")
+        if bool(presets) == bool(workloads):
+            raise _InputError("specify exactly one of ?preset=<name> or ?workload=<json>")
+        if presets:
+            try:
+                return get_preset(presets[0])
+            except ValueError as exc:
+                raise _InputError(str(exc)) from exc
+        try:
+            data = json.loads(workloads[0])
+        except json.JSONDecodeError as exc:
+            raise _InputError(f"invalid workload: invalid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise _InputError("invalid workload: body must be a JSON object")
+        try:
+            return Workload.from_dict(data)
+        except ValueError as exc:
+            raise _InputError(f"invalid workload: {exc}") from exc
+
+    def _workload_from_body(self) -> Workload:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise _InputError("invalid Content-Length") from exc
+        if length <= 0 or length > MAX_BODY_BYTES:
+            raise _InputError(f"body must be 1..{MAX_BODY_BYTES} bytes of JSON")
         raw = self.rfile.read(length)
         try:
             data = json.loads(raw.decode("utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("body must be a JSON object")
-            workload = Workload.from_dict(data)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-            self._respond(400, {"ok": False, "error": f"invalid workload: {exc}"})
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _InputError(f"invalid workload: {exc}") from exc
+        if not isinstance(data, dict):
+            raise _InputError("invalid workload: body must be a JSON object")
+        try:
+            return Workload.from_dict(data)
+        except ValueError as exc:
+            raise _InputError(f"invalid workload: {exc}") from exc
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path not in ("/plan", "/v1/plan"):
+            self._error(404, EXIT_INPUT_ERROR, f"not found: {path}")
             return
         try:
-            active = self.ctx.manager.active_leases()
-        except LeaseError as exc:
-            self._respond(500, {"ok": False, "error": str(exc)})
+            workload = self._workload_from_body()
+        except _InputError as exc:
+            self._error(400, EXIT_INPUT_ERROR, str(exc))
             return
-        receipt = plan_placement(
-            self.ctx.topology, workload, active, horizon_min=self.ctx.horizon_min
-        )
-        self._respond(200, receipt.to_dict())
+        try:
+            payload = self._plan_payload(workload)
+        except LeaseError as exc:
+            self._error(500, EXIT_STORE_ERROR, str(exc))
+            return
+        if path == "/plan":
+            payload.pop("exit_code", None)
+        self._respond(200, payload)
 
     def _method_not_allowed(self) -> None:
         self._respond(405, {"ok": False, "error": "method not allowed"})

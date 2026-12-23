@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "silicon-sched"
-version = "0.2.0"
+version = "0.3.0"
 description = "Capability-aware, thermal-slope-aware, crash-proof GPU scheduler for mixed multi-GPU + big-RAM AI rigs."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -51,7 +51,7 @@ exclude_lines = ["pragma: no cover", "if __name__ == .__main__.:"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]

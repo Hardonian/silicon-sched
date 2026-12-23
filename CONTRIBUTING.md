@@ -73,6 +73,19 @@ particular:
    reads telemetry and never edits configs or touches cooldown files.
 10. **Stable exit codes.** 0 ok, 2 admission rejected / hard guard, 3 lease
     busy / timeout, 4 config/input error, 1 other error.
+11. **Explain and simulate stay read-only and deterministic.** `explain` must
+    reuse the solver's exact evaluation (no parallel scoring logic);
+    `simulate` uses synthetic hardware and an ephemeral store only and must
+    never touch host state or user lease/cooldown files.
+12. **`/v1/*` endpoints are dry-run by construction.** Planning/status
+    endpoints may read the store but must never write leases, reap, or touch
+    the cooldown file; malformed input returns 400 with `exit_code: 4`.
+13. **Engine hard guards.** `sd-cli` refuses non-image workloads and FP8/BF16
+    on Pascal/Volta; `--flash-attn on` is emitted only when every selected GPU
+    has a verified FlashAttention baseline (otherwise omitted with a warning).
+14. **Release workflow safety.** Tag-triggered release builds pass
+    `github.ref_name` through `env:` (never interpolated into shell/Python),
+    pin actions to full commit SHAs, and require `contents: read`.
 
 ## Pull requests
 

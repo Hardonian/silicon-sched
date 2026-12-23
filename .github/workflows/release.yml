@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag matches package version
+        env:
+          # github.ref_name is passed through env (never interpolated into shell/Python source).
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, re, sys
+          tag = os.environ["TAG"]
+          text = pathlib.Path("src/silicon_sched/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'__version__\s*=\s*"(.*?)"', text)
+          version = match.group(1) if match else ""
+          print(f"tag={tag} version={version}")
+          if tag != f"v{version}":
+              sys.exit(f"tag {tag!r} does not match package version v{version}")
+          PY
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Verify install smoke test
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install --upgrade pip >/dev/null
+          "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" --help >/dev/null
+          "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" --version
+          "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" demo
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: silicon-sched-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

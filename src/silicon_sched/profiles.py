@@ -25,8 +25,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "ctx_size": 65536,
         "model_path": "models/agent-64k.gguf",
         "prompt_profile": "long",
-        "cache_type_k": "f16",
-        "cache_type_v": "f16",
+        "cache_type_k": "q8_0",
+        "cache_type_v": "q8_0",
+        "prefer_flash_attn": True,
     },
     "coding-fast-mtp": {
         "id": "coding-fast-mtp",
@@ -63,6 +64,11 @@ PRESETS: dict[str, dict[str, Any]] = {
         "prompt_profile": "none",
         "cache_type_k": "f16",
         "cache_type_v": "f16",
+        "image_width": 1024,
+        "image_height": 1024,
+        "image_steps": 25,
+        "image_cfg_scale": 6.5,
+        "image_output": "output.png",
     },
     "moe-ram-offload": {
         "id": "moe-ram-offload",

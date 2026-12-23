@@ -1,0 +1,71 @@
+{
+  "timestamp": "2026-01-01T00:00:00+00:00",
+  "host": {
+    "arch": "x86_64",
+    "physical_cores": 32,
+    "logical_cores": 64,
+    "numa_nodes": 1,
+    "has_avx512": false,
+    "ram_total_gb": 256.0,
+    "ram_free_gb": 200.0,
+    "ram_bandwidth_gbs": 190.0
+  },
+  "gpus": [
+    {
+      "uuid": "GPU-synth-ada-24g",
+      "pci_bus_id": "synth-pci-1001",
+      "name": "NVIDIA GeForce RTX 4090",
+      "compute_cap": "8.9",
+      "vram_total_mib": 24576,
+      "vram_free_mib": 24000,
+      "reserve_mib": 512,
+      "temp_c": 45.0,
+      "temp_limit_c": 89.0,
+      "temp_slope_c_per_min": 0.1,
+      "power_w": 32.0,
+      "power_limit_w": 450.0,
+      "bandwidth_gbs": 1008.0,
+      "mem_type": "gddr6x",
+      "display_attached": false
+    },
+    {
+      "uuid": "GPU-synth-p40-24g",
+      "pci_bus_id": "synth-pci-1002",
+      "name": "Tesla P40",
+      "compute_cap": "6.1",
+      "vram_total_mib": 24576,
+      "vram_free_mib": 23000,
+      "reserve_mib": 512,
+      "temp_c": 48.0,
+      "temp_limit_c": 86.0,
+      "temp_slope_c_per_min": 0.1,
+      "power_w": 45.0,
+      "power_limit_w": 250.0,
+      "bandwidth_gbs": 346.0,
+      "mem_type": "gddr5",
+      "display_attached": false
+    },
+    {
+      "uuid": "GPU-synth-rtx3060-12g",
+      "pci_bus_id": "synth-pci-1003",
+      "name": "NVIDIA GeForce RTX 3060",
+      "compute_cap": "8.6",
+      "vram_total_mib": 12288,
+      "vram_free_mib": 11000,
+      "reserve_mib": 512,
+      "temp_c": 50.0,
+      "temp_limit_c": 93.0,
+      "temp_slope_c_per_min": 0.3,
+      "power_w": 16.0,
+      "power_limit_w": 187.0,
+      "bandwidth_gbs": 360.0,
+      "mem_type": "gddr6",
+      "display_attached": false
+    }
+  ],
+  "p2p_matrix": {
+    "GPU-synth-ada-24g|GPU-synth-p40-24g": "no_p2p",
+    "GPU-synth-ada-24g|GPU-synth-rtx3060-12g": "no_p2p",
+    "GPU-synth-p40-24g|GPU-synth-rtx3060-12g": "no_p2p"
+  }
+}

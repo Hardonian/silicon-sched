@@ -15,7 +15,7 @@ import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from .lease import LeaseManager
 from .models import AdmissionDenied, GPUDevice, Lease, Topology, Workload
@@ -217,7 +217,7 @@ def run_supervised(
                 pp_tok_s, tg_tok_s = metrics_fn()
             except Exception:  # metrics reporting must never fail a run
                 pp_tok_s, tg_tok_s = None, None
-        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        timestamp = datetime.now(UTC).isoformat(timespec="seconds")
         for uuid in lease.uuids:
             gpu = gpu_by_uuid.get(uuid)
             if gpu is None:
