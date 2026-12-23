@@ -170,4 +170,71 @@ truncate any co-tenant cooldown file.**
   owner-only permissions where the OS allows, and the API is loopback-only by
   default, but any local user who can write the store can tamper with it.
 - The HTTP API accepts no shell strings, no file paths, and no commands.
-- The probe executes only `nvidia-smi` and `lscpu` by absolute argument list.
+- The probe executes only `nvidia-smi`, `rocm-smi`, `xpu-smi`, `sysctl`,
+`system_profiler`, and `lscpu` by absolute argument list.
+
+## v0.2 extensions
+
+### Multi-vendor capability guard
+
+- `capabilities.py` holds per-vendor baseline tables (`nvidia`, `amd`, `intel`,
+  `apple`). `capability_for(arch, vendor)` resolves NVIDIA compute
+  capabilities (`"8.6"`, `"sm_86"`, `"10.0"`) and non-NVIDIA architecture tags
+  or product names (`cdna3`, `gfx1100`, `RX 7900 XTX`, `battlemage`,
+  `Apple M2 Pro`). Unknown vendor/architecture returns `None`, which
+  `check_compatibility` turns into a hard rejection.
+- Vendor probes in `probe.py` are optional and graceful: each returns `[]`
+  when its tool is missing, times out, or fails. `probe_live()` aggregates all
+  vendors and raises only when none report a GPU.
+- Apple Silicon devices are marked `unified_memory=True`; the solver refuses
+  to recommend host-RAM offload for them because VRAM and RAM are the same
+  physical pool.
+
+### Command generation (`codegen.py`)
+
+- `generate_command(receipt, workload, topology)` is pure and re-validates
+  compatibility for every selected GPU. A rejected receipt, unsupported dtype,
+  unsupported FlashAttention, or offload without `allow_cpu_offload` returns a
+  refusal (`ok=False`, non-zero CLI exit) — no best-effort command is ever
+  emitted.
+- Output argv: `llama-server|llama-cli`, model path, loopback host/port (server
+  only), `--ctx-size`, `--n-gpu-layers 999`, split mode + headroom-weighted
+  tensor split for multi-GPU, MoE/CPU offload flags, KV cache types,
+  `--flash-attn` only when required and supported, `--spec-type draft-mtp` only
+  for short-prompt profiles, and `--cache-ram` only when host RAM allows after
+  KV cache and offload reserves.
+- Warnings are explicit: long-prompt MTP/PP regression, no-P2P layer split,
+  no-AVX-512 CPU offload, tight-RAM cache-ram omission, unified memory.
+
+### Config & profiles
+
+- `profiles.py` defines validated built-in presets. `config.py` parses TOML
+  with `tomllib` into immutable dataclasses with strict key/type validation;
+  `apply_config(topology, config)` is a pure transform returning a new
+  topology with device reserves raised, thermal limits lowered, and excluded
+  devices removed (including their P2P pairs).
+
+### Telemetry & calibration
+
+- `telemetry.py` records opt-in JSONL with hashed `dev-<hash>` aliases and
+  device classes; never raw identifiers. `summarize_telemetry` computes
+  deterministic nearest-rank p50/p95/max, temperature drift, reserve
+  suggestions, and reports `config_edited=false` / `cooldown_touched=false`.
+- The runner tracks peak VRAM, peak temperature, and thermal slope from the
+  same injected telemetry callback used for trips; telemetry failures never
+  fail a run.
+
+### CLI exit-code contract
+
+| Code | Meaning |
+| --- | --- |
+| `0` | OK |
+| `1` | Other error (doctor issues, unexpected runtime error) |
+| `2` | Admission rejected / hard-guard refusal |
+| `3` | Lease store busy (lock timeout) or supervised run timeout |
+| `4` | Config / input error |
+
+Handled errors with `--json` emit `{"ok": false, "exit_code": n, "error": ...}`
+on stderr. `LeaseManager.acquire(..., wait_timeout_s=...)` raises
+`LeaseBusyError` when the store lock cannot be taken in time (exit 3); failed
+admission still never touches the cooldown file.

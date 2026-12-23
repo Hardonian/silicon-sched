@@ -30,9 +30,19 @@ Security-relevant properties that are in scope and tested:
   document; unknown fields (including anything resembling a command) are
   rejected with `400`, and there is no code path from HTTP input to process
   spawn.
-- **No shell interpolation.** The probe invokes `nvidia-smi` and `lscpu` by
-  argument list with `shell=False` and a 5-second timeout. The supervised
-  runner spawns commands by argument list, never through a shell.
+- **No shell interpolation.** The probe invokes `nvidia-smi`, `rocm-smi`,
+  `xpu-smi`, `sysctl`, `system_profiler`, and `lscpu` by argument list with
+  `shell=False` and a 5-second timeout. The supervised runner and generated
+  commands spawn by argument list, never through a shell.
+- **Device identifiers are masked by default.** `silicon-sched probe` replaces
+  raw device ids with synthetic `dev-<hash>` aliases; raw ids require
+  `--show-uuids`.
+- **Telemetry is opt-in and privacy-preserving.** The JSONL recorder stores
+  only timestamps, workload ids, device classes, hashed aliases, and numeric
+  metrics — never raw UUIDs, PCI ids, hostnames, prompts, model paths, or
+  secrets. `calibrate` is read-only and never edits configs or cooldown files.
+- **Config files are data, not code.** TOML is parsed with `tomllib` and a
+  strict schema; unknown keys and unknown device uuids are rejected.
 - **Bounded request bodies.** The HTTP API reads at most 1 MiB per request.
 - **Owner-only state files.** Lease store, cooldown file, and lock file are
   written with mode `0600` on POSIX systems, and store writes are atomic

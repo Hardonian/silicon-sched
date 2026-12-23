@@ -32,7 +32,7 @@ def make_gpu(
 ) -> GPUDevice:
     return GPUDevice(
         uuid=uuid,
-        pci_bus_id="0000:01:00.0",
+        pci_bus_id="synth-pci-0001",
         name=name,
         compute_cap=compute_cap,
         vram_total_mib=vram_total_mib,

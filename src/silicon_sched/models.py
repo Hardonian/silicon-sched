@@ -17,6 +17,19 @@ PRIORITY_RANK = {"interactive": 0, "image_burst": 1, "background": 2, "benchmark
 KNOWN_DTYPES = frozenset({"fp32", "fp16", "bf16", "fp8", "tf32", "int8_dp4a", "int8_tensor"})
 P2P_LINKS = frozenset({"nvlink", "pcie", "no_p2p"})
 MODES = ("single_gpu", "multi_gpu_split", "gpu_plus_ram_offload", "rejected")
+VENDORS = ("nvidia", "amd", "intel", "apple")
+PROMPT_PROFILES = ("auto", "short", "long", "none")
+KV_CACHE_TYPES = ("f16", "bf16", "f32", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1")
+
+
+def normalize_arch(value: object) -> str:
+    """Normalise a non-NVIDIA architecture tag (e.g. ``gfx1100``, ``Apple M2``)."""
+    if not isinstance(value, str):
+        raise ValueError("architecture must be a string")
+    text = " ".join(value.strip().lower().split())
+    if not text:
+        raise ValueError("architecture must not be empty")
+    return text
 
 
 def normalize_compute_cap(value: object) -> str:
@@ -116,11 +129,17 @@ class GPUDevice:
     mem_type: str = "unknown"
     display_attached: bool = False
     throttle_reasons: str = "0x0"
+    vendor: str = "nvidia"
 
     def __post_init__(self) -> None:
         if not self.uuid.strip():
             raise ValueError("GPUDevice: uuid must not be empty")
-        object.__setattr__(self, "compute_cap", normalize_compute_cap(self.compute_cap))
+        vendor = self.vendor.strip().lower() or "nvidia"
+        object.__setattr__(self, "vendor", vendor)
+        if vendor == "nvidia":
+            object.__setattr__(self, "compute_cap", normalize_compute_cap(self.compute_cap))
+        else:
+            object.__setattr__(self, "compute_cap", normalize_arch(self.compute_cap))
         object.__setattr__(self, "mem_type", self.mem_type.strip().lower() or "unknown")
         if self.vram_total_mib <= 0:
             raise ValueError("GPUDevice: vram_total_mib must be > 0")
@@ -165,6 +184,7 @@ class GPUDevice:
             mem_type=_as_str(data.get("mem_type", "unknown"), "mem_type"),
             display_attached=_as_bool(data.get("display_attached", False), "display_attached"),
             throttle_reasons=_as_str(data.get("throttle_reasons", "0x0"), "throttle_reasons"),
+            vendor=_as_str(data.get("vendor", "nvidia"), "vendor"),
         )
         return gpu
 
@@ -173,6 +193,7 @@ class GPUDevice:
             "uuid": self.uuid,
             "pci_bus_id": self.pci_bus_id,
             "name": self.name,
+            "vendor": self.vendor,
             "compute_cap": self.compute_cap,
             "vram_total_mib": self.vram_total_mib,
             "vram_free_mib": self.vram_free_mib,
@@ -316,6 +337,12 @@ class Workload:
     kv_cache_ram_gb: float = 0.0
     ttl_s: int = 3600
     tags: tuple[str, ...] = ()
+    ctx_size: int = 4096
+    model_path: str = "models/model.gguf"
+    prompt_profile: str = "auto"
+    cache_type_k: str = "f16"
+    cache_type_v: str = "f16"
+    n_cpu_moe: int = 0
 
     def __post_init__(self) -> None:
         if not self.id.strip():
@@ -341,11 +368,34 @@ class Workload:
         object.__setattr__(self, "requires_dtypes", cleaned)
         object.__setattr__(self, "tags", tuple(self.tags))
         mem_class = self.preferred_mem_class.strip().lower()
-        if mem_class not in ("", "hbm", "gddr"):
+        if mem_class not in ("", "hbm", "gddr", "unified"):
             raise ValueError(
-                f"Workload: preferred_mem_class must be '', 'hbm' or 'gddr', got {mem_class!r}"
+                f"Workload: preferred_mem_class must be '', 'hbm', 'gddr' or 'unified', "
+                f"got {mem_class!r}"
             )
         object.__setattr__(self, "preferred_mem_class", mem_class)
+        if self.ctx_size <= 0:
+            raise ValueError("Workload: ctx_size must be > 0")
+        if self.n_cpu_moe < 0:
+            raise ValueError("Workload: n_cpu_moe must be >= 0")
+        if not self.model_path.strip():
+            raise ValueError("Workload: model_path must not be empty")
+        profile = self.prompt_profile.strip().lower()
+        if profile not in PROMPT_PROFILES:
+            raise ValueError(
+                f"Workload: unknown prompt_profile {self.prompt_profile!r}; "
+                f"expected one of {PROMPT_PROFILES}"
+            )
+        object.__setattr__(self, "prompt_profile", profile)
+        cache_k = self.cache_type_k.strip().lower()
+        cache_v = self.cache_type_v.strip().lower()
+        for cache_name, cache_value in (("cache_type_k", cache_k), ("cache_type_v", cache_v)):
+            if cache_value not in KV_CACHE_TYPES:
+                raise ValueError(
+                    f"Workload: unknown {cache_name} {cache_value!r}; expected one of {KV_CACHE_TYPES}"
+                )
+        object.__setattr__(self, "cache_type_k", cache_k)
+        object.__setattr__(self, "cache_type_v", cache_v)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Workload:
@@ -369,6 +419,12 @@ class Workload:
             kv_cache_ram_gb=_as_float(data.get("kv_cache_ram_gb", 0.0), "kv_cache_ram_gb"),
             ttl_s=_as_int(data.get("ttl_s", 3600), "ttl_s"),
             tags=_as_str_tuple(tags, "tags"),
+            ctx_size=_as_int(data.get("ctx_size", 4096), "ctx_size"),
+            model_path=_as_str(data.get("model_path", "models/model.gguf"), "model_path"),
+            prompt_profile=_as_str(data.get("prompt_profile", "auto"), "prompt_profile"),
+            cache_type_k=_as_str(data.get("cache_type_k", "f16"), "cache_type_k"),
+            cache_type_v=_as_str(data.get("cache_type_v", "f16"), "cache_type_v"),
+            n_cpu_moe=_as_int(data.get("n_cpu_moe", 0), "n_cpu_moe"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -386,6 +442,12 @@ class Workload:
             "kv_cache_ram_gb": self.kv_cache_ram_gb,
             "ttl_s": self.ttl_s,
             "tags": list(self.tags),
+            "ctx_size": self.ctx_size,
+            "model_path": self.model_path,
+            "prompt_profile": self.prompt_profile,
+            "cache_type_k": self.cache_type_k,
+            "cache_type_v": self.cache_type_v,
+            "n_cpu_moe": self.n_cpu_moe,
         }
 
 

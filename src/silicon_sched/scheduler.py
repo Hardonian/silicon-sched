@@ -110,7 +110,7 @@ def _score_gpu(
     gpu: GPUDevice, workload: Workload, usable_mib: int, horizon_min: float
 ) -> dict[str, float]:
     weights = WEIGHTS[workload.kind]
-    capability = capability_for(gpu.compute_cap)
+    capability = capability_for(gpu.compute_cap, gpu.vendor)
     projected = _projected_temp(gpu, horizon_min)
 
     bandwidth = weights["bandwidth"] * min(gpu.bandwidth_gbs / REFERENCE_BANDWIDTH_GBS, 1.0)
@@ -345,6 +345,11 @@ def _best_offload(
     best: _Candidate | None = None
     best_utility = 0.0
     for candidate in sorted(candidates, key=lambda cand: cand.gpu.uuid):
+        capability = capability_for(candidate.gpu.compute_cap, candidate.gpu.vendor)
+        if capability is not None and capability.unified_memory:
+            # Host RAM and GPU memory are the same physical pool; offloading
+            # to host RAM would not add capacity.
+            continue
         offloaded_mib = max(workload.vram_required_mib - candidate.usable_mib, 0)
         ram_needed_gb = offloaded_mib / 1024.0 + workload.kv_cache_ram_gb
         if topology.host.ram_free_gb < ram_needed_gb:

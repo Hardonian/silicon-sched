@@ -61,6 +61,20 @@ instances, or for homogeneous subsets of your rig.
   local, single-host, and file-based by design.
 - You want a model server. This is not one.
 
+## v0.2 additions
+
+silicon-sched now also emits the llama.cpp invocation for the chosen placement
+(`emit-cmd` / `plan --emit-cmd`): exact argv, headroom-weighted tensor split,
+layer/row split mode, cache types, FlashAttention guard, RAM cache sizing, and
+MoE expert-offload flags with explicit warnings. The same placement receipt can
+still be handed to any other engine instead.
+
+The capability matrix is multi-vendor: NVIDIA Pascal through Blackwell, AMD
+CDNA 2/3 and RDNA 3/4, Intel Arc Alchemist/Battlemage, and Apple Silicon
+M1–M4 (unified memory). Probe coverage includes `rocm-smi`, `xpu-smi`, and
+Apple `sysctl`/`system_profiler` when present; missing tools are skipped
+gracefully.
+
 ## Design trade-offs
 
 - **File-based lease store instead of a daemon.** No service to babysit, no

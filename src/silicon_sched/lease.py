@@ -58,6 +58,10 @@ class LeaseStoreError(LeaseError):
     """The lease store (or cooldown file) exists but cannot be read/parsed."""
 
 
+class LeaseBusyError(LeaseError):
+    """The lease store lock could not be acquired within the caller's timeout."""
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -106,13 +110,27 @@ class LeaseManager:
         return float(self._now_fn())
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, wait_timeout_s: float | None = None) -> Iterator[None]:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
         with self._thread_lock:
             flags = os.O_CREAT | os.O_RDWR
             fd = os.open(self.lock_path, flags, 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                if wait_timeout_s is None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                else:
+                    deadline = self._now() + max(wait_timeout_s, 0.0)
+                    while True:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError as exc:
+                            if self._now() >= deadline:
+                                raise LeaseBusyError(
+                                    f"lease store {self.store_path} is busy "
+                                    f"(lock not acquired within {wait_timeout_s:.1f}s)"
+                                ) from exc
+                            time.sleep(0.01)
                 try:
                     yield
                 finally:
@@ -293,13 +311,16 @@ class LeaseManager:
         topology: Topology,
         *,
         command: str = "",
+        wait_timeout_s: float | None = None,
     ) -> Lease | AdmissionDenied:
         """Try to place ``workload`` and record an exclusive lease if it fits.
 
         Failed admission returns :class:`AdmissionDenied` and NEVER touches the
-        cooldown file (Failed-Admission Cooldown Invariant).
+        cooldown file (Failed-Admission Cooldown Invariant). ``wait_timeout_s``
+        bounds how long to wait for the store lock (raises ``LeaseBusyError``
+        on timeout); ``None`` blocks indefinitely.
         """
-        with self._locked():
+        with self._locked(wait_timeout_s=wait_timeout_s):
             now = self._now()
             leases = self._read_store_unlocked()
             active, stale = self._classify(leases, now)

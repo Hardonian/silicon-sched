@@ -25,9 +25,9 @@ from silicon_sched.probe import (
 )
 
 SMI_OUTPUT = (
-    "GPU-synth-v100, 00000000:01:00.0, Tesla V100-SXM2-16GB, 7.0, 16384, 1000, 15000, "
+    "GPU-synth-v100, synth-pci-0001, Tesla V100-SXM2-16GB, 7.0, 16384, 1000, 15000, "
     "52, 45.51, 300.00, 0x0000000000000000\n"
-    "GPU-synth-p40, 00000000:81:00.0, Tesla P40, 6.1, 24576, 1500, 23000, "
+    "GPU-synth-p40, synth-pci-0002, Tesla P40, 6.1, 24576, 1500, 23000, "
     "42, [N/A], 250.00, 0x0000000000000000\n"
 )
 
@@ -74,17 +74,17 @@ def test_parse_nvidia_smi_fields_and_reference_enrichment() -> None:
 
 def test_parse_nvidia_smi_rejects_malformed_rows() -> None:
     with pytest.raises(ProbeError, match="expected 11 columns"):
-        parse_nvidia_smi("GPU-x, 0000:01:00.0, Tesla P40\n")
+        parse_nvidia_smi("GPU-x, synth-pci-0001, Tesla P40\n")
     with pytest.raises(ProbeError, match="no GPU rows"):
         parse_nvidia_smi("\n\n")
     with pytest.raises(ProbeError, match="missing uuid or name"):
         parse_nvidia_smi(", , Tesla P40, 6.1, 24576, 0, 24576, 40, 10, 250, 0x0\n")
     with pytest.raises(ProbeError, match="invalid compute capability"):
         parse_nvidia_smi(
-            "GPU-x, 0000:01:00.0, Tesla P40, weird, 24576, 0, 24576, 40, 10, 250, 0x0\n"
+            "GPU-x, synth-pci-0001, Tesla P40, weird, 24576, 0, 24576, 40, 10, 250, 0x0\n"
         )
     with pytest.raises(ProbeError, match="non-positive memory"):
-        parse_nvidia_smi("GPU-x, 0000:01:00.0, Tesla P40, 6.1, 0, 0, 0, 40, 10, 250, 0x0\n")
+        parse_nvidia_smi("GPU-x, synth-pci-0001, Tesla P40, 6.1, 0, 0, 0, 40, 10, 250, 0x0\n")
 
 
 def test_run_nvidia_smi_success(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -197,7 +197,7 @@ def test_load_topology_yaml_subset(tmp_path: Path) -> None:
     yaml_text = """# synthetic YAML topology
 gpus:
   - uuid: GPU-yaml-1
-    pci_bus_id: 0000:01:00.0
+    pci_bus_id: synth-pci-0001
     name: Test GPU One
     compute_cap: "8.6"
     vram_total_mib: 12288

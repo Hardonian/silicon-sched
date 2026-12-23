@@ -13,7 +13,7 @@ python3 -m venv .venv
 pip install -e ".[dev]"
 ```
 
-Requires Python 3.10+. There are no runtime dependencies.
+Requires Python 3.11+. There are no runtime dependencies.
 
 ## Running the gates
 
@@ -25,10 +25,11 @@ That runs, in order:
 
 1. `ruff check .`
 2. `ruff format --check .`
-3. `mypy src tests` (strict)
-4. `pytest -v`
-5. `bash scripts/privacy_scan.sh` (no real GPU UUIDs, emails, tokens, keys, or
-   non-loopback IPs in the repo)
+3. `mypy --strict src tests`
+4. `pytest -v --cov=silicon_sched --cov-report=term-missing --cov-fail-under=85`
+5. `bash scripts/privacy_scan.sh` (no real GPU UUIDs, PCI BDFs, absolute home
+   paths, emails, tokens/API keys, private keys, non-loopback IPs, or local
+   hostnames in the repo)
 
 You can also run individual pieces:
 
@@ -60,8 +61,18 @@ particular:
 6. **Loopback by default.** The API must refuse non-loopback hosts without the
    explicit opt-in flag, and no HTTP route may execute commands.
 7. **No private host data.** Examples, docs, and tests use synthetic GPU UUIDs
-   (`GPU-synth-...`) and synthetic temperatures/VRAM. Never commit a real
-   `nvidia-smi` capture or a live lease store.
+   (`GPU-synth-...`), synthetic device aliases (`dev-<hash>`), synthetic PCI ids
+   (`synth-pci-NNNN` — never a real PCI BDF), and synthetic temperatures/VRAM.
+   Never commit a real `nvidia-smi` capture, a real config, or a live lease
+   store. Telemetry records may only contain hashed aliases and device classes.
+8. **Command generation is a hard guard.** `emit-cmd` must refuse (exit 2)
+   unsupported precision/features or unpermitted offload; argv is always a
+   list (no shell strings), and the default bind is loopback.
+9. **Config is strict, telemetry/calibration is non-mutating.** Unknown config
+   keys / presets / device uuids fail with exit 4. `calibrate`/`stats` only
+   reads telemetry and never edits configs or touches cooldown files.
+10. **Stable exit codes.** 0 ok, 2 admission rejected / hard guard, 3 lease
+    busy / timeout, 4 config/input error, 1 other error.
 
 ## Pull requests
 

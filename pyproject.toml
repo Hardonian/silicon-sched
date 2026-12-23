@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "silicon-sched"
-version = "0.1.0"
+version = "0.2.0"
 description = "Capability-aware, thermal-slope-aware, crash-proof GPU scheduler for mixed multi-GPU + big-RAM AI rigs."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Scott Hardie" }]
 keywords = ["gpu", "scheduler", "vram", "llm", "ollama", "llama.cpp", "comfyui", "vllm"]
@@ -18,7 +18,6 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -60,7 +59,7 @@ select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 strict = true
 mypy_path = "src"
 files = ["src", "tests"]

@@ -1,0 +1,17 @@
+# Example silicon-sched configuration (synthetic device ids).
+# Copy, adjust paths and device uuids to match your topology, then pass
+# `--config config.toml` to plan / emit-cmd / run / lease / doctor / serve.
+
+[defaults]
+preset = "agent-64k"
+store = ".state/leases.json"
+horizon_min = 10.0
+# telemetry = ".state/telemetry.jsonl"
+
+[devices."GPU-synth-v100-16g"]
+reserve_mib = 1024
+max_temp_c = 82.0
+excluded = false
+
+[devices."GPU-synth-rtx3060-12g"]
+excluded = false

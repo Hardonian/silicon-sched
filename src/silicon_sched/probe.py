@@ -10,14 +10,21 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .capabilities import reference_gpu_spec
+from .capabilities import (
+    capability_for,
+    infer_arch_from_name,
+    reference_gpu_spec,
+    tier_bandwidth_gbs,
+)
 from .mini_yaml import MiniYamlError, parse_yaml
 from .models import GPUDevice, HostCPU, Topology, Workload, normalize_compute_cap
 
@@ -153,6 +160,342 @@ def run_nvidia_smi() -> str:
     return result.stdout
 
 
+def _run_optional_tool(args: list[str]) -> str:
+    """Run a read-only vendor tool; raises ProbeError if missing/failed/timed out."""
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT_S,
+            check=False,
+            shell=False,
+        )
+    except FileNotFoundError as exc:
+        raise ProbeError(f"{args[0]} not found on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ProbeError(f"{args[0]} timed out after {PROBE_TIMEOUT_S:.0f}s") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        message = detail[0][:200] if detail else "no output"
+        raise ProbeError(f"{args[0]} failed (exit {result.returncode}): {message}")
+    return result.stdout
+
+
+def _leading_float(token: str, default: float = 0.0) -> float:
+    match = re.search(r"-?\d+(?:\.\d+)?", token)
+    if match is None:
+        return default
+    try:
+        return float(match.group(0))
+    except ValueError:
+        return default
+
+
+def _bytes_to_mib(token: str) -> int:
+    value = _leading_float(token, 0.0)
+    if value <= 0:
+        return 0
+    return round(value / (1024 * 1024))
+
+
+# --------------------------------------------------------------------------
+# NVIDIA
+# --------------------------------------------------------------------------
+
+
+def probe_nvidia() -> list[GPUDevice]:
+    """Graceful NVIDIA probe: returns [] when nvidia-smi is absent or fails."""
+    try:
+        return parse_nvidia_smi(run_nvidia_smi())
+    except (ProbeError, ValueError, OSError):
+        return []
+
+
+# --------------------------------------------------------------------------
+# AMD (ROCm)
+# --------------------------------------------------------------------------
+
+ROCM_SMI_ARGS: tuple[str, ...] = (
+    "rocm-smi",
+    "--showuniqueid",
+    "--showproductname",
+    "--showmeminfo",
+    "vram",
+    "--showtemp",
+    "--showpower",
+    "--showbus",
+    "--json",
+)
+
+
+def run_rocm_smi() -> str:
+    """Read-only ``rocm-smi --json`` query (5s timeout, no shell)."""
+    return _run_optional_tool(list(ROCM_SMI_ARGS))
+
+
+def _pick_flat(flat: Mapping[str, str], *needles: str) -> str:
+    for needle in needles:
+        for key, value in flat.items():
+            if needle in key:
+                return value
+    return ""
+
+
+def parse_rocm_smi(output: str) -> list[GPUDevice]:
+    """Parse ``rocm-smi --json`` output into AMD GPU devices."""
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise ProbeError(f"invalid rocm-smi JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ProbeError("rocm-smi JSON must be an object")
+    gpus: list[GPUDevice] = []
+    for card_key in sorted(data):
+        if re.fullmatch(r"card\d+", card_key) is None:
+            continue
+        info = data[card_key]
+        if not isinstance(info, dict):
+            continue
+        flat: dict[str, str] = {}
+        for key, value in info.items():
+            if isinstance(value, dict):
+                for sub_key, sub_value in value.items():
+                    flat[f"{key} {sub_key}".lower()] = str(sub_value)
+            else:
+                flat[str(key).lower()] = str(value)
+
+        name = (
+            _pick_flat(flat, "card series", "card model", "card sku", "product name") or "AMD GPU"
+        )
+        arch = infer_arch_from_name("amd", name)
+        capability = capability_for(arch, "amd")
+        total_mib = _bytes_to_mib(
+            _pick_flat(flat, "vram total memory", "vram total", "total memory")
+        )
+        if total_mib <= 0:
+            raise ProbeError(f"rocm-smi {card_key}: could not parse VRAM total")
+        used_mib = _bytes_to_mib(_pick_flat(flat, "vram used memory", "vram used", "used memory"))
+        free_mib = max(min(total_mib - used_mib, total_mib), 0)
+        temp_c = _leading_float(
+            _pick_flat(flat, "temperature (sensor edge)", "temperature", "edge"), 45.0
+        )
+        power_w = _leading_float(_pick_flat(flat, "average graphics package power", "power"), 0.0)
+        unique_id = _pick_flat(flat, "unique id", "serial") or f"rocm-{card_key}"
+        pci_bus_id = _pick_flat(flat, "pci bus", "bus") or "unknown"
+        tier = capability.bandwidth_tier if capability is not None else "unknown"
+        mem_type = "hbm" if tier == "very_high" else "gddr"
+        gpus.append(
+            GPUDevice(
+                uuid=unique_id,
+                pci_bus_id=pci_bus_id,
+                name=name,
+                vendor="amd",
+                compute_cap=arch,
+                vram_total_mib=total_mib,
+                vram_free_mib=free_mib,
+                temp_c=temp_c,
+                temp_limit_c=95.0,
+                power_w=power_w,
+                bandwidth_gbs=tier_bandwidth_gbs(tier),
+                mem_type=mem_type,
+                throttle_reasons="0x0",
+            )
+        )
+    if not gpus:
+        raise ProbeError("rocm-smi returned no card entries")
+    return gpus
+
+
+def probe_amd() -> list[GPUDevice]:
+    """Graceful AMD probe: returns [] when rocm-smi is absent or fails."""
+    try:
+        return parse_rocm_smi(run_rocm_smi())
+    except (ProbeError, ValueError, OSError):
+        return []
+
+
+# --------------------------------------------------------------------------
+# Intel (XPU / SYCL)
+# --------------------------------------------------------------------------
+
+
+def run_xpu_smi() -> str:
+    """Read-only ``xpu-smi discovery -j`` query (5s timeout, no shell)."""
+    return _run_optional_tool(["xpu-smi", "discovery", "-j"])
+
+
+def _entry_number(entry: Mapping[str, Any], key: str, default: float = 0.0) -> float:
+    value = entry.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    return float(value)
+
+
+def parse_xpu_smi(output: str) -> list[GPUDevice]:
+    """Parse ``xpu-smi discovery -j`` JSON into Intel GPU devices."""
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise ProbeError(f"invalid xpu-smi JSON: {exc}") from exc
+    raw_devices: Any
+    if isinstance(data, dict):
+        if "devices" in data:
+            raw_devices = data["devices"]
+        elif "device_name" in data or "device_id" in data:
+            raw_devices = [data]
+        else:
+            raw_devices = []
+    elif isinstance(data, list):
+        raw_devices = data
+    else:
+        raise ProbeError("xpu-smi JSON must be a list or object")
+    if not isinstance(raw_devices, list):
+        raise ProbeError("xpu-smi 'devices' must be a list")
+    gpus: list[GPUDevice] = []
+    for index, entry in enumerate(raw_devices):
+        if not isinstance(entry, dict):
+            continue
+
+        name = str(entry.get("device_name") or entry.get("name") or "Intel GPU")
+        arch = infer_arch_from_name("intel", name)
+        capability = capability_for(arch, "intel")
+        total_mib = round(_entry_number(entry, "memory_total_mib"))
+        if total_mib <= 0:
+            total_mib = round(_entry_number(entry, "memory_physical_size_byte") / (1024 * 1024))
+        if total_mib <= 0:
+            continue
+        free_mib = round(_entry_number(entry, "memory_free_mib"))
+        if free_mib <= 0:
+            free_mib = total_mib
+        device_id = str(entry.get("device_id", entry.get("id", index)))
+        pci_bus_id = str(entry.get("pci_bdf") or entry.get("pci_bus_id") or "unknown")
+        tier = capability.bandwidth_tier if capability is not None else "unknown"
+        gpus.append(
+            GPUDevice(
+                uuid=f"intel-xpu-{device_id}",
+                pci_bus_id=pci_bus_id,
+                name=name,
+                vendor="intel",
+                compute_cap=arch,
+                vram_total_mib=total_mib,
+                vram_free_mib=min(free_mib, total_mib),
+                temp_c=_entry_number(entry, "temperature_c", 45.0),
+                temp_limit_c=90.0,
+                power_w=_entry_number(entry, "power_w"),
+                bandwidth_gbs=tier_bandwidth_gbs(tier),
+                mem_type="gddr6",
+                throttle_reasons="0x0",
+            )
+        )
+    if not gpus:
+        raise ProbeError("xpu-smi returned no parseable devices")
+    return gpus
+
+
+def probe_intel() -> list[GPUDevice]:
+    """Graceful Intel probe: returns [] when xpu-smi is absent or fails."""
+    try:
+        return parse_xpu_smi(run_xpu_smi())
+    except (ProbeError, ValueError, OSError):
+        return []
+
+
+# --------------------------------------------------------------------------
+# Apple Silicon (sysctl / system_profiler)
+# --------------------------------------------------------------------------
+
+_APPLE_CHIP_RE = re.compile(r"\bm([1-4])\b")
+
+
+def parse_apple_chip(name: str) -> str:
+    """Map an Apple brand/model string to ``m1``..``m4`` (or ``unknown``)."""
+    match = _APPLE_CHIP_RE.search(name.strip().lower())
+    if match is None:
+        return "unknown"
+    return f"m{match.group(1)}"
+
+
+def build_apple_gpu(brand: str, memsize_bytes: int) -> GPUDevice:
+    """Build one unified-memory Apple GPU from brand + ``hw.memsize``."""
+    chip = parse_apple_chip(brand)
+    capability = capability_for(chip, "apple")
+    total_mib = round(memsize_bytes / (1024 * 1024))
+    if total_mib <= 0:
+        raise ProbeError("Apple unified memory size must be > 0")
+    tier = capability.bandwidth_tier if capability is not None else "unknown"
+    reserve_mib = min(4096, max(total_mib // 8, 256))
+    return GPUDevice(
+        uuid=f"apple-{chip}-unified",
+        pci_bus_id="unified",
+        name=brand.strip() or "Apple Silicon GPU",
+        vendor="apple",
+        compute_cap=chip,
+        vram_total_mib=total_mib,
+        vram_free_mib=total_mib,
+        reserve_mib=reserve_mib,
+        temp_c=50.0,
+        temp_limit_c=100.0,
+        bandwidth_gbs=tier_bandwidth_gbs(tier),
+        mem_type="unified",
+        throttle_reasons="0x0",
+    )
+
+
+def parse_apple_system_profiler(output: str) -> list[str]:
+    """Extract GPU model names from ``system_profiler SPDisplaysDataType -json``."""
+    try:
+        data = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise ProbeError(f"invalid system_profiler JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ProbeError("system_profiler JSON must be an object")
+    entries = data.get("SPDisplaysDataType", [])
+    if not isinstance(entries, list):
+        raise ProbeError("system_profiler SPDisplaysDataType must be a list")
+    names: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        model = entry.get("sppci_model") or entry.get("_name") or entry.get("model")
+        if isinstance(model, str) and model.strip():
+            names.append(model.strip())
+    return names
+
+
+def run_sysctl(name: str) -> str:
+    """Read-only ``sysctl -n <name>`` query."""
+    return _run_optional_tool(["sysctl", "-n", name]).strip()
+
+
+def probe_apple() -> list[GPUDevice]:
+    """Graceful Apple Silicon probe: returns [] on non-Apple hosts or failure."""
+    try:
+        memsize = int(run_sysctl("hw.memsize"))
+    except (ProbeError, ValueError, OSError):
+        return []
+    brand = ""
+    try:
+        brand = run_sysctl("machdep.cpu.brand_string")
+    except (ProbeError, ValueError, OSError):
+        brand = ""
+    if not brand or parse_apple_chip(brand) == "unknown":
+        try:
+            names = parse_apple_system_profiler(
+                _run_optional_tool(["system_profiler", "SPDisplaysDataType", "-json"])
+            )
+        except (ProbeError, ValueError, OSError):
+            names = []
+        if names:
+            brand = names[0]
+    if not brand:
+        brand = "Apple Silicon GPU"
+    try:
+        return [build_apple_gpu(brand, memsize)]
+    except ProbeError:
+        return []
+
+
 def parse_meminfo(text: str) -> tuple[float, float]:
     """Return ``(ram_total_gb, ram_free_gb)`` from ``/proc/meminfo`` text."""
     values: dict[str, int] = {}
@@ -209,6 +552,13 @@ def probe_host() -> HostCPU:
             )
         except (OSError, ProbeError):
             mem_total, mem_free = 0.0, 0.0
+    if mem_total == 0.0 and sys.platform == "darwin":
+        try:
+            total_bytes = float(run_sysctl("hw.memsize"))
+        except (ProbeError, ValueError, OSError):
+            total_bytes = 0.0
+        if total_bytes > 0:
+            mem_total = round(total_bytes / (1024**3), 2)
     lscpu_result: subprocess.CompletedProcess[str] | None = None
     try:
         lscpu_result = subprocess.run(
@@ -255,11 +605,20 @@ def _utc_now() -> str:
 
 
 def probe_live() -> Topology:
-    """Probe real hardware (read-only). Raises :class:`ProbeError` on failure."""
-    gpus = tuple(parse_nvidia_smi(run_nvidia_smi()))
+    """Probe real hardware read-only across vendors.
+
+    Each vendor probe is optional and graceful (returns ``[]`` when its tool
+    is missing or fails). Raises :class:`ProbeError` only when *no* GPU is
+    detected by any vendor tool.
+    """
+    gpus: list[GPUDevice] = []
+    for vendor_probe in (probe_nvidia, probe_amd, probe_intel, probe_apple):
+        gpus.extend(vendor_probe())
+    if not gpus:
+        raise ProbeError("no GPU detected via nvidia-smi, rocm-smi, xpu-smi, or Apple sysctl")
     host = probe_host()
     return Topology(
-        gpus=gpus,
+        gpus=tuple(gpus),
         host=host,
         p2p_matrix=detect_p2p_matrix([gpu.uuid for gpu in gpus]),
         timestamp=_utc_now(),

@@ -31,7 +31,7 @@ def _run(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, str,
 def test_version_and_help(capsys: pytest.CaptureFixture[str]) -> None:
     code, out, err = _run(capsys, ["--version"])
     assert code == 0
-    assert "0.1.0" in out
+    assert "0.2.0" in out
     assert err == ""
     code, out, _err = _run(capsys, ["--help"])
     assert code == 0
@@ -40,7 +40,7 @@ def test_version_and_help(capsys: pytest.CaptureFixture[str]) -> None:
 
 def test_no_command_is_clean_error(capsys: pytest.CaptureFixture[str]) -> None:
     code, _out, err = _run(capsys, [])
-    assert code == 1
+    assert code == 4
     assert err.startswith("error:")
     assert "Traceback" not in err
 
@@ -70,7 +70,7 @@ def test_probe_live_failure_is_clean(
 
     monkeypatch.setattr(cli, "probe_live", explode)
     code, _out, err = _run(capsys, ["probe"])
-    assert code == 1
+    assert code == 4
     assert "nvidia-smi not found" in err
     assert "Traceback" not in err
 
@@ -156,13 +156,13 @@ def test_plan_bad_workload_is_clean_error(
         capsys,
         ["plan", str(tmp_path / "missing.json"), "--topology", FRANKENSTEIN, "--store", store],
     )
-    assert code == 1
+    assert code == 4
     assert "error:" in err
     assert "Traceback" not in err
     code, _out, err = _run(
         capsys, ["plan", "{not json", "--topology", FRANKENSTEIN, "--store", store]
     )
-    assert code == 1
+    assert code == 4
     assert "inline workload is not valid JSON" in err
 
 
@@ -215,7 +215,7 @@ def test_lease_cli_lifecycle(capsys: pytest.CaptureFixture[str], tmp_path: Path)
     assert code == 0
     assert json.loads(out)["released"] == lease_id
     code, _out, err = _run(capsys, ["lease", "release", "lease-missing", "--store", store])
-    assert code == 1
+    assert code == 4
     assert "not found" in err
     code, out, _err = _run(capsys, ["lease", "reap", "--store", store])
     assert code == 0
@@ -306,7 +306,7 @@ def test_run_requires_command_after_separator(
     code, _out, err = _run(
         capsys, ["run", IMAGE_WORKLOAD, "--topology", FRANKENSTEIN, "--store", store]
     )
-    assert code == 1
+    assert code == 4
     assert "command after '--'" in err
 
 
@@ -384,7 +384,7 @@ def test_serve_refuses_non_loopback(capsys: pytest.CaptureFixture[str], tmp_path
             str(tmp_path / "leases.json"),
         ],
     )
-    assert code == 1
+    assert code == 4
     assert "non-loopback" in err
     assert "Traceback" not in err
 
@@ -441,4 +441,4 @@ def test_module_entrypoint_version() -> None:
         check=False,
     )
     assert proc.returncode == 0
-    assert "silicon-sched 0.1.0" in proc.stdout
+    assert "silicon-sched 0.2.0" in proc.stdout

@@ -15,12 +15,15 @@ import subprocess
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from .lease import LeaseManager
 from .models import AdmissionDenied, GPUDevice, Lease, Topology, Workload
 from .probe import ProbeError, probe_live
+from .telemetry import RunTelemetryRecord, TelemetryRecorder, device_alias, device_class
 
 TelemetryFn = Callable[[], Sequence[GPUDevice]]
+MetricsFn = Callable[[], tuple[float | None, float | None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,19 +61,22 @@ def _terminate(proc: subprocess.Popen[bytes], grace_s: float) -> None:
             proc.wait(timeout=5.0)
 
 
-def _check_trip(
-    telemetry_fn: TelemetryFn | None,
+def _sample_telemetry(telemetry_fn: TelemetryFn | None) -> Sequence[GPUDevice]:
+    if telemetry_fn is None:
+        return ()
+    try:
+        return telemetry_fn()
+    except Exception:  # telemetry must never crash the supervised child
+        return ()
+
+
+def _trip_from_samples(
+    samples: Sequence[GPUDevice],
     gpu_by_uuid: dict[str, GPUDevice],
     lease: Lease,
     workload: Workload,
 ) -> str | None:
-    if telemetry_fn is None:
-        return None
-    try:
-        live = telemetry_fn()
-    except Exception:  # telemetry must never crash the supervised child
-        return None
-    for sample in live:
+    for sample in samples:
         if sample.uuid not in lease.uuid_allocations:
             continue
         gpu = gpu_by_uuid.get(sample.uuid)
@@ -81,6 +87,38 @@ def _check_trip(
         if sample.vram_free_mib < gpu.reserve_mib:
             return "reserve_breach"
     return None
+
+
+@dataclass(slots=True)
+class _PeakState:
+    vram_used: dict[str, int]
+    temp: dict[str, float]
+    slope_c_per_s: dict[str, float]
+    previous: dict[str, tuple[float, float]]
+
+
+def _track_samples(
+    samples: Sequence[GPUDevice],
+    lease: Lease,
+    gpu_by_uuid: dict[str, GPUDevice],
+    sample_time: float,
+    state: _PeakState,
+) -> None:
+    for sample in samples:
+        uuid = sample.uuid
+        if uuid not in lease.uuid_allocations or uuid not in gpu_by_uuid:
+            continue
+        used_mib = max(sample.vram_total_mib - sample.vram_free_mib, 0)
+        state.vram_used[uuid] = max(state.vram_used.get(uuid, 0), used_mib)
+        state.temp[uuid] = max(state.temp.get(uuid, sample.temp_c), sample.temp_c)
+        previous = state.previous.get(uuid)
+        if previous is not None:
+            previous_time, previous_temp = previous
+            delta_s = sample_time - previous_time
+            if delta_s > 0:
+                slope = max((sample.temp_c - previous_temp) / delta_s, 0.0)
+                state.slope_c_per_s[uuid] = max(state.slope_c_per_s.get(uuid, 0.0), slope)
+        state.previous[uuid] = (sample_time, sample.temp_c)
 
 
 def run_supervised(
@@ -94,6 +132,8 @@ def run_supervised(
     grace_s: float = 5.0,
     max_seconds: float | None = None,
     now_fn: Callable[[], float] = time.time,
+    telemetry_recorder: TelemetryRecorder | None = None,
+    metrics_fn: MetricsFn | None = None,
 ) -> RunResult:
     """Run ``command`` under a lease with thermal/reserve supervision."""
     if not command:
@@ -119,6 +159,14 @@ def run_supervised(
     exit_code = 1
     stop_reason = "exited"
     released = False
+    peak_state = _PeakState(
+        vram_used={uuid: 0 for uuid in lease.uuids},
+        temp={
+            uuid: (gpu_by_uuid[uuid].temp_c if uuid in gpu_by_uuid else 0.0) for uuid in lease.uuids
+        },
+        slope_c_per_s={uuid: 0.0 for uuid in lease.uuids},
+        previous={},
+    )
 
     try:
         try:
@@ -138,7 +186,9 @@ def run_supervised(
                     stop_reason = "timeout"
                     _terminate(proc, grace_s)
                     break
-                trip = _check_trip(telemetry_fn, gpu_by_uuid, lease, workload)
+                samples = _sample_telemetry(telemetry_fn)
+                _track_samples(samples, lease, gpu_by_uuid, now, peak_state)
+                trip = _trip_from_samples(samples, gpu_by_uuid, lease, workload)
                 if trip is not None:
                     stop_reason = trip
                     _terminate(proc, grace_s)
@@ -158,6 +208,35 @@ def run_supervised(
             reason=stop_reason,
             healthy=(stop_reason == "exited" and exit_code == 0),
         )
+
+    if telemetry_recorder is not None:
+        pp_tok_s: float | None = None
+        tg_tok_s: float | None = None
+        if metrics_fn is not None:
+            try:
+                pp_tok_s, tg_tok_s = metrics_fn()
+            except Exception:  # metrics reporting must never fail a run
+                pp_tok_s, tg_tok_s = None, None
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for uuid in lease.uuids:
+            gpu = gpu_by_uuid.get(uuid)
+            if gpu is None:
+                continue
+            record = RunTelemetryRecord(
+                ts=timestamp,
+                workload=workload.id,
+                device_class=device_class(gpu.vendor, gpu.compute_cap),
+                device_alias=device_alias(uuid),
+                peak_vram_mib=peak_state.vram_used.get(uuid, 0),
+                peak_temp_c=round(peak_state.temp.get(uuid, gpu.temp_c), 2),
+                thermal_slope_c_per_s=round(peak_state.slope_c_per_s.get(uuid, 0.0), 4),
+                pp_tok_s=pp_tok_s,
+                tg_tok_s=tg_tok_s,
+                vram_total_mib=gpu.vram_total_mib,
+                temp_limit_c=gpu.temp_limit_c,
+            )
+            with contextlib.suppress(OSError):
+                telemetry_recorder.append(record)
 
     return RunResult(
         exit_code=exit_code,

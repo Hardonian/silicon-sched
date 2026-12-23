@@ -25,8 +25,8 @@ step() {
 
 step "ruff check" ${RUN}/ruff check .
 step "ruff format --check" ${RUN}/ruff format --check .
-step "mypy" ${PY} -m mypy src tests
-step "pytest" ${PY} -m pytest -v
+step "mypy --strict" ${PY} -m mypy --strict src tests
+step "pytest" ${PY} -m pytest -v --cov=silicon_sched --cov-report=term-missing --cov-fail-under=85
 step "privacy scan" bash scripts/privacy_scan.sh
 
 echo "ALL GATES PASS"

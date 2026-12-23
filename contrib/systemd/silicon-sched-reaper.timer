@@ -1,0 +1,17 @@
+# User timer template — copy to ~/.config/systemd/user/ with the matching
+# .service unit, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now silicon-sched-reaper.timer
+[Unit]
+Description=Run silicon-sched lease reaper every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=60
+# Persistent=true catches up missed runs after the machine was powered off.
+Persistent=true
+Unit=silicon-sched-reaper.service
+
+[Install]
+WantedBy=timers.target

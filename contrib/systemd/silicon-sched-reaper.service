@@ -1,0 +1,21 @@
+# User unit template — copy to ~/.config/systemd/user/ and adjust paths.
+#
+# Ordering note: the reaper only reads/writes the lease store JSON under the
+# user's state directory. It never loads the GPU driver, so it does NOT need
+# After=nvidia-persistenced / rocm-smi / any GPU service — only the filesystem.
+# If your store lives on a separate mount, add RequiresMountsFor=<dir>.
+[Unit]
+Description=silicon-sched lease reaper (dead-PID and TTL expiry)
+Documentation=https://github.com/Hardonian/silicon-sched
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# Default store: ~/.local/state/silicon-sched/leases.json
+ExecStart=%h/.local/bin/silicon-sched lease reap
+# Non-default store examples:
+# ExecStart=%h/.local/bin/silicon-sched lease reap --store %h/state/silicon-sched/leases.json
+# Environment=SILICON_SCHED_STATE_DIR=%h/.local/state/silicon-sched
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
