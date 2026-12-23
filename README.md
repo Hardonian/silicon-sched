@@ -28,6 +28,10 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
 
 ## What's new in 0.5.0 (security and honesty remediation)
 
+> **0.5.1 patch:** `run --topology FILE` now skips live telemetry by default
+> (lease + process-group supervision only) and opts in with `--live-telemetry`.
+> See [`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md).
+
 v0.5.0 fixes every P0 finding from an external red-team review of v0.4.0. The
 claims that could not be made true in single-host userspace Python were renamed
 and scoped down instead of re-worded.
@@ -379,7 +383,7 @@ errors (exit 4). See [`examples/config.toml`](examples/config.toml).
 - `calibrate` / `stats` only reads the JSONL and prints p50/p95 summaries and
   suggestions. It never edits configs or touches cooldown files.
 
-## Known limitations (v0.5.0)
+## Known limitations (v0.5.x)
 
 - **No queue, preemption or fairness.** `priority` is stored for audit only.
   Use Slurm/GPUStack/Ray when you need a real scheduler.
@@ -445,4 +449,5 @@ topologies).
 MIT — see [`LICENSE`](LICENSE). Citation metadata is in
 [`CITATION.cff`](CITATION.cff). Security policy: [`SECURITY.md`](SECURITY.md).
 Contributions: [`CONTRIBUTING.md`](CONTRIBUTING.md). Release notes:
+[`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md) (current) and
 [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md).

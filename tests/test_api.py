@@ -59,7 +59,7 @@ def test_health(api: tuple[str, LeaseManager, Topology]) -> None:
     assert payload["ok"] is True
     assert payload["degraded"] is False
     assert payload["service"] == "silicon-sched"
-    assert payload["version"] == "0.5.0"
+    assert payload["version"] == "0.5.1"
 
 
 def test_status_includes_topology_and_leases(api: tuple[str, LeaseManager, Topology]) -> None:

@@ -22,7 +22,7 @@ silicon-sched is a **single-host, local, userspace coordination utility**. It is
 not a security boundary between mutually hostile local users, not a sandbox,
 and not designed for exposure to untrusted networks.
 
-What v0.5.0 actually enforces (each covered by tests):
+What v0.5.x actually enforces (each covered by tests):
 
 - **Child environment allowlist.** `run` spawns with only `PATH`, `HOME`,
   `TMPDIR`, `LANG`, `LC_ALL`, `TERM`, `USER`, `LOGNAME` from the parent, plus

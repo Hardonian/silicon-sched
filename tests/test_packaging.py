@@ -10,7 +10,7 @@ from conftest import REPO_ROOT
 
 
 def test_version_consistent_across_metadata() -> None:
-    assert silicon_sched.__version__ == "0.5.0"
+    assert silicon_sched.__version__ == "0.5.1"
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == silicon_sched.__version__
     assert pyproject["project"]["name"] == "silicon-sched"
@@ -18,7 +18,7 @@ def test_version_consistent_across_metadata() -> None:
     assert pyproject["project"]["requires-python"] == ">=3.11"
     assert pyproject["project"]["scripts"] == {"silicon-sched": "silicon_sched.cli:main"}
     citation = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    assert "version: 0.5.0" in citation
+    assert "version: 0.5.1" in citation
 
 
 def test_hatch_wheel_packages_only_runtime_module() -> None:

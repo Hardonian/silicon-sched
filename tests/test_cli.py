@@ -30,7 +30,7 @@ def _run(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, str,
 def test_version_and_help(capsys: pytest.CaptureFixture[str]) -> None:
     code, out, err = _run(capsys, ["--version"])
     assert code == 0
-    assert "0.5.0" in out
+    assert "0.5.1" in out
     assert err == ""
     code, out, _err = _run(capsys, ["--help"])
     assert code == 0
@@ -467,4 +467,4 @@ def test_module_entrypoint_version() -> None:
         check=False,
     )
     assert proc.returncode == 0
-    assert "silicon-sched 0.5.0" in proc.stdout
+    assert "silicon-sched 0.5.1" in proc.stdout

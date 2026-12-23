@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here.
 
+## [0.5.1] - 2026-12-23
+
+### Fixed
+
+- `run --topology FILE` no longer probes live GPU telemetry by default.
+  Previously the CLI always wired the live probe, so on a host without GPUs
+  (CI) or with a failing probe the runner failed closed with `telemetry_lost`
+  (exit 143) before `--max-seconds` timeout handling. File-topology runs now
+  use lease + process-group supervision only and print a warning; pass
+  `--live-telemetry` to probe the live host with fail-closed behaviour.
+  Regression test covers both branches.
+
 ## [0.5.0] - 2026-12-23
 
 ### Security / correctness remediation (all v0.4.0 P0 findings)
