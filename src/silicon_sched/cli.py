@@ -670,6 +670,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return EXIT_DENIED
     telemetry_path = args.telemetry or (config.defaults.telemetry if config else None)
     recorder = TelemetryRecorder(telemetry_path) if telemetry_path else None
+    use_live_telemetry = bool(args.live_telemetry) or args.topology is None
+    if not use_live_telemetry:
+        print(
+            "warning: --topology FILE without --live-telemetry: live thermal/reserve telemetry "
+            "is disabled (lease + process-group supervision only)",
+            file=sys.stderr,
+        )
     metrics_fn = None
     if args.pp_tok_s is not None or args.tg_tok_s is not None:
         pp_value: float | None = args.pp_tok_s
@@ -703,7 +710,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         workload,
         topology,
         manager,
-        telemetry_fn=default_telemetry,
+        telemetry_fn=default_telemetry if use_live_telemetry else None,
         poll_interval_s=args.poll_interval,
         grace_s=args.grace,
         max_seconds=args.max_seconds,
@@ -1138,6 +1145,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-seconds", type=float, default=None)
     run.add_argument(
         "--telemetry", metavar="PATH", default=None, help="opt-in JSONL run telemetry path"
+    )
+    run.add_argument(
+        "--live-telemetry",
+        action="store_true",
+        help=(
+            "with --topology FILE, still probe live GPU telemetry (fail-closed if the probe "
+            "fails); without it, file topologies run with lease + process-group supervision only"
+        ),
     )
     run.add_argument(
         "--env-pass",

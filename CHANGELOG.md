@@ -10,7 +10,8 @@ All notable changes to this project are documented here.
   passed); new session + `PR_SET_PDEATHSIG`; process-group termination with
   PGID-survival verification before lease release; `lease_lost` on failed
   renewal; vendor visibility env (`CUDA`/`HIP`+`ROCR`/`ZE`) with mixed-vendor
-  refusal; policy re-check immediately before spawn.
+  refusal; policy re-check immediately before spawn; `--topology FILE` runs
+  skip live telemetry unless `--live-telemetry` is passed.
 - **Policy**: every model/file path in argv validated against
   `allowed_model_roots`; `local_only` covers `--hf-repo`/`-hf`/`--hf-file`/
   `--model-url`/`--lora-url`/`host:port` and remote env vars;

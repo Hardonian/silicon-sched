@@ -118,6 +118,9 @@ cooldown file.**
   no survivors before releasing the lease. A surviving group keeps the lease
   and yields `process_tree_survived` (`released=False`).
 - Failure handling: `telemetry_lost` after 3 consecutive telemetry failures;
+  when the CLI is given `--topology FILE`, live telemetry is disabled by default
+  (lease + process-group supervision only) unless `--live-telemetry` is passed,
+  so a file topology never silently binds supervision to unrelated live GPUs;
   `lease_lost` when `renew()` returns False; `thermal_trip` at the instant
   ceiling; `thermal_slope` when a rolling 60 s least-squares slope projects to
   the ceiling within 2 minutes; `reserve_breach` when whole-GPU used memory

@@ -242,6 +242,77 @@ def test_runner_re_evaluates_policy_before_spawn(tmp_path: Path) -> None:
     assert manager.status()["active_count"] == 0
 
 
+def test_cli_run_file_topology_telemetry_default_and_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    calls: list[int] = []
+
+    def fail_if_called() -> list[GPUDevice]:
+        calls.append(1)
+        raise AssertionError("default_telemetry should not be called")
+
+    monkeypatch.setattr(cli, "default_telemetry", fail_if_called)
+    store = str(tmp_path / "state" / "leases.json")
+    code = cli.main(
+        [
+            "run",
+            "image-gguf-safe",
+            "--topology",
+            FRANKENSTEIN,
+            "--store",
+            store,
+            "--poll-interval",
+            "0.02",
+            "--max-seconds",
+            "0.2",
+            "--grace",
+            "0.3",
+            "--",
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 3
+    assert "stop_reason=timeout" in captured.out
+    assert "live thermal/reserve telemetry is disabled" in captured.err
+    assert calls == []
+
+    def broken_telemetry() -> list[GPUDevice]:
+        calls.append(1)
+        raise ProbeError("synthetic probe failure")
+
+    monkeypatch.setattr(cli, "default_telemetry", broken_telemetry)
+    code = cli.main(
+        [
+            "run",
+            "image-gguf-safe",
+            "--topology",
+            FRANKENSTEIN,
+            "--store",
+            store,
+            "--live-telemetry",
+            "--poll-interval",
+            "0.01",
+            "--grace",
+            "0.3",
+            "--max-seconds",
+            "5",
+            "--",
+            sys.executable,
+            "-c",
+            "import time; time.sleep(30)",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 143
+    assert "stop_reason=telemetry_lost" in captured.out
+    assert calls  # live telemetry was actually attempted
+
+
 # ------------------------------------------------------- R3: leases and CLI
 
 

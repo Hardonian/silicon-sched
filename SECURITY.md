@@ -39,7 +39,10 @@ What v0.5.0 actually enforces (each covered by tests):
 - **Fail-closed supervision.** Probe failures and timeouts are distinct from
   "no GPU". `nvidia-smi` and other probes run under a hard join deadline in a
   watcher thread so a D-state hang cannot wedge the runner. Three consecutive
-  telemetry failures stop the job with `telemetry_lost`.
+  telemetry failures stop the job with `telemetry_lost`. `run --topology FILE`
+  does not probe live telemetry unless `--live-telemetry` is passed (lease +
+  process-group supervision only), so a modeled topology is never silently
+  bound to unrelated live GPUs.
 - **Secret scrubbing.** `--api-key`, `--hf-token`, `--token`, `--password`,
   `Authorization:` headers, `Bearer`/`Basic` tokens, URL `user:pass@`
   credentials, `-p`/`--prompt` values and known secret shapes are redacted from

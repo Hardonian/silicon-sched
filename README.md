@@ -173,6 +173,12 @@ silicon-sched emit-cmd image-gguf-safe --engine sdcli --model models/sd.gguf
 silicon-sched run agent-64k --telemetry .state/telemetry.jsonl -- \
   llama-server -m models/agent-64k.gguf --host 127.0.0.1 --port 8081
 
+# With --topology FILE, live GPU telemetry is disabled by default (the file may
+# describe hardware that is not this host): lease + process-group supervision
+# only. Add --live-telemetry to probe the live host and fail closed on failure.
+silicon-sched run agent-64k --topology my-rig.json --live-telemetry -- \
+  llama-server -m models/agent-64k.gguf --host 127.0.0.1 --port 8081
+
 # Calibrate from collected telemetry (read-only: never edits config or cooldown)
 silicon-sched calibrate --telemetry .state/telemetry.jsonl
 
@@ -306,7 +312,7 @@ cooldown mutation.
 | `silicon-sched plan [WORKLOAD] [--topology FILE] [--store PATH] [--explain] [--json] [--emit-cmd] [--engine llama\|sdcli] [--policy FILE] [--receipt-out PATH]` | Deterministic placement, optional policy gate and audit receipt |
 | `silicon-sched explain [WORKLOAD] [--topology FILE] [--store PATH] [--json]` | Per-device score breakdown, VRAM budget, exact rejection reasons, advice |
 | `silicon-sched emit-cmd [WORKLOAD] [--engine llama\|sdcli] [--binary llama-server\|llama-cli] [--model PATH] [--host H] [--port N] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] [--json]` | Generate an engine command with device-visibility prefix (exit 2 on refusal/policy denial) |
-| `silicon-sched run [WORKLOAD] [--topology FILE] [--dry-run] [--telemetry PATH] [--env-pass KEY] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] -- <cmd...>` | Supervised run: lease, allowlisted env, process-group cleanup, fail-closed telemetry, thermal trip, receipt |
+| `silicon-sched run [WORKLOAD] [--topology FILE] [--live-telemetry] [--dry-run] [--telemetry PATH] [--env-pass KEY] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] -- <cmd...>` | Supervised run: lease, allowlisted env, process-group cleanup, fail-closed telemetry, thermal trip, receipt (`--topology FILE` runs without live telemetry unless `--live-telemetry`) |
 | `silicon-sched lease acquire [WORKLOAD] (--pid PID \| --hold) [--timeout S]` | Acquire a lease for an existing owner PID, or block holding it until SIGINT/SIGTERM |
 | `silicon-sched lease status\|release\|reap` | Lease store inspection/maintenance |
 | `silicon-sched verify-receipt <PATH> [--require-signature] [--expected-count N] [--expected-tail-hash SHA256] [--json]` | Verify hash, chain, seq, optional HMAC and truncation anchors (exit 0/2) |
@@ -388,6 +394,9 @@ errors (exit 4). See [`examples/config.toml`](examples/config.toml).
 - **Single-shot probes cannot measure a thermal slope.** `probe` reports
   `temp_slope_c_per_min: null`. Slope-aware projection only exists inside a
   supervised run (rolling least-squares over the last 60 s, 2-minute horizon).
+  A `run --topology FILE` uses the file as the hardware model and does not
+  probe live telemetry unless `--live-telemetry` is passed, so file-topology
+  runs get lease + process-group supervision but no thermal/reserve trips.
 - **Hardware tables are conservative baselines, not benchmarks.** AMD/Intel
   tables and `rocm-smi`/`xpu-smi` parsers are untested against every vendor
   release. Unknown NVIDIA names warn and score with conservative defaults.
