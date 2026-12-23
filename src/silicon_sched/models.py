@@ -547,6 +547,7 @@ class Lease:
     pid_starttime: int = 0
     expires_at_mono: float | None = None
     fencing_epoch: int = 0
+    containment: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.lease_id.strip():
@@ -565,6 +566,8 @@ class Lease:
             raise ValueError("Lease: pid_starttime must be >= 0")
         if self.fencing_epoch < 0:
             raise ValueError("Lease: fencing_epoch must be >= 0")
+        if self.containment is not None and not isinstance(self.containment, dict):
+            raise ValueError("Lease: containment must be an object or null")
 
     @property
     def uuids(self) -> tuple[str, ...]:
@@ -600,6 +603,14 @@ class Lease:
                 value, "uuid_allocations value"
             )
         raw_mono = raw.get("expires_at_mono")
+        raw_containment = raw.get("containment")
+        containment: dict[str, Any] | None = None
+        if raw_containment is not None:
+            if not isinstance(raw_containment, Mapping):
+                raise ValueError("Lease: containment must be an object or null")
+            containment = {
+                _as_str(key, "containment key"): value for key, value in raw_containment.items()
+            }
         return cls(
             lease_id=_as_str(_req(raw, "lease_id", name), "lease_id"),
             workload_id=_as_str(_req(raw, "workload_id", name), "workload_id"),
@@ -614,6 +625,7 @@ class Lease:
             pid_starttime=_as_int(raw.get("pid_starttime", 0), "pid_starttime"),
             expires_at_mono=None if raw_mono is None else _as_float(raw_mono, "expires_at_mono"),
             fencing_epoch=_as_int(raw.get("fencing_epoch", 0), "fencing_epoch"),
+            containment=containment,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -631,6 +643,7 @@ class Lease:
             "pid_starttime": self.pid_starttime,
             "expires_at_mono": self.expires_at_mono,
             "fencing_epoch": self.fencing_epoch,
+            "containment": dict(self.containment) if self.containment is not None else None,
         }
 
 

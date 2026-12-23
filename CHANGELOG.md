@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here.
 
+## [0.6.0] - 2026-12-23
+
+### Added
+
+- **cgroup v2 containment (`containment.py`)**: `run --containment
+  auto|systemd|cgroupfs|none`, `--memory-max-mib`, `--pids-max`,
+  `--cpuset-cpus`. systemd backend = transient `--user` service unit
+  (`--collect --wait --pipe`) with an env trampoline (0600 env file, cleared
+  manager env, `execvpe`); cgroupfs backend = delegated child cgroup with
+  `cgroup.kill`; `none` explicit/warned; explicit backends fail closed.
+- **Fencing**: leases store their containment scope (`attach_containment`);
+  stale leases with live scopes are retained as fences (`fence_holder_alive`),
+  `reap()` keeps them, `doctor --fix` kills the scope then reaps.
+- **pidfd signaling** for the direct child; PGID + scope liveness verified
+  before lease release.
+- **Receipt binding**: hashed optional `containment`, `binary` (`name`,
+  `sha256`, `resolved`) and `wait_status` fields; `/v1/leases` strips the
+  containment root.
+- **`doctor --containment`** reports effective backend + reasons (text/JSON).
+
+### Changed
+
+- `run_supervised` accepts containment options; pre-spawn executable check
+  returns `spawn_error` before opening a scope.
+- Containment details surface in `run --json` payload.
+
 ## [0.5.1] - 2026-12-23
 
 ### Fixed

@@ -26,6 +26,45 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
                                           └──► serve    ──► hardened loopback /v1/* API
 ```
 
+## What's new in 0.6.0 (containment & identity)
+
+v0.6 makes a lease release mean the resource is actually free.
+
+- **cgroup v2 containment for `run`:** `--containment auto|systemd|cgroupfs|none`
+  (default `auto`). `systemd` creates a transient `--user` service unit
+  (`systemd-run --unit=... --collect --wait --pipe`) with optional
+  `--memory-max-mib`, `--pids-max`, `--cpuset-cpus` limits; systemd owns the
+  cgroup and kills every process in it. `cgroupfs` creates a child cgroup under
+  a delegated writable cgroup v2 subtree and uses `cgroup.kill`; `none` is
+  explicit and warned.
+- **Exact child environment under systemd:** the service runs a tiny Python
+  trampoline that reads a `0600` env file, deletes it, clears the user
+  manager's environment, and `execvpe`s the command with exactly the
+  allowlisted env. Secret values never appear in argv.
+- **Fencing across crashes:** the lease records its containment scope
+  (`backend`, `target`). A stale lease whose scope still has live processes is
+  kept as a fence: admission is denied with `fence_holder_alive`, `reap()`
+  leaves it in place, and `doctor --fix` terminates the scope (`cgroup.kill` /
+  `systemctl stop`) before reaping. A surviving job can no longer be
+  double-booked after TTL or `kill -9`.
+- **pidfd termination:** children are signalled through a pidfd when Linux
+  provides one, avoiding PID-reuse kills; process-group and cgroup sweeps are
+  verified before the lease is released.
+- **Receipt binding:** `run --receipt-out` now records `containment`
+  (backend/target/enforced/limits), `binary` (`name`, `sha256`, `resolved`) and
+  `wait_status` (`returncode`, `kind`, `signal`).
+- **`doctor --containment`:** reports `systemd --user`, `cgroupfs`, or `none`
+  with the reason for each, without changing host state.
+
+```bash
+# Contain a job: 8 GiB RAM ceiling, 128 tasks, CPUs 0-7, full cgroup kill-all
+silicon-sched run agent-64k --containment auto \
+  --memory-max-mib 8192 --pids-max 128 --cpuset-cpus 0-7 -- \
+  llama-server -m models/agent-64k.gguf --host 127.0.0.1 --port 8081
+
+silicon-sched doctor --containment
+```
+
 ## What's new in 0.5.0 (security and honesty remediation)
 
 > **0.5.1 patch:** `run --topology FILE` now skips live telemetry by default
@@ -316,12 +355,12 @@ cooldown mutation.
 | `silicon-sched plan [WORKLOAD] [--topology FILE] [--store PATH] [--explain] [--json] [--emit-cmd] [--engine llama\|sdcli] [--policy FILE] [--receipt-out PATH]` | Deterministic placement, optional policy gate and audit receipt |
 | `silicon-sched explain [WORKLOAD] [--topology FILE] [--store PATH] [--json]` | Per-device score breakdown, VRAM budget, exact rejection reasons, advice |
 | `silicon-sched emit-cmd [WORKLOAD] [--engine llama\|sdcli] [--binary llama-server\|llama-cli] [--model PATH] [--host H] [--port N] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] [--json]` | Generate an engine command with device-visibility prefix (exit 2 on refusal/policy denial) |
-| `silicon-sched run [WORKLOAD] [--topology FILE] [--live-telemetry] [--dry-run] [--telemetry PATH] [--env-pass KEY] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] -- <cmd...>` | Supervised run: lease, allowlisted env, process-group cleanup, fail-closed telemetry, thermal trip, receipt (`--topology FILE` runs without live telemetry unless `--live-telemetry`) |
+| `silicon-sched run [WORKLOAD] [--topology FILE] [--live-telemetry] [--containment auto\|systemd\|cgroupfs\|none] [--memory-max-mib N] [--pids-max N] [--cpuset-cpus CPUS] [--dry-run] [--telemetry PATH] [--env-pass KEY] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] -- <cmd...>` | Supervised run: lease, allowlisted env, cgroup containment (when available), process-group cleanup, fail-closed telemetry, thermal trip, receipt (`--topology FILE` runs without live telemetry unless `--live-telemetry`) |
 | `silicon-sched lease acquire [WORKLOAD] (--pid PID \| --hold) [--timeout S]` | Acquire a lease for an existing owner PID, or block holding it until SIGINT/SIGTERM |
 | `silicon-sched lease status\|release\|reap` | Lease store inspection/maintenance |
 | `silicon-sched verify-receipt <PATH> [--require-signature] [--expected-count N] [--expected-tail-hash SHA256] [--json]` | Verify hash, chain, seq, optional HMAC and truncation anchors (exit 0/2) |
 | `silicon-sched replay <RECEIPT.json> [--policy FILE] [--json]` | Offline replay + deterministic drift diff |
-| `silicon-sched doctor [--store PATH] [--fix] [--json]` | Store health: stale/reused/boot-mismatched leases, corruption, orphan temps, lock filesystem |
+| `silicon-sched doctor [--store PATH] [--fix] [--containment] [--json]` | Store health: stale/reused/boot-mismatched leases, live fences, corruption, orphan temps, lock filesystem; `--containment` reports available enforcement backends |
 | `silicon-sched calibrate\|stats --telemetry PATH [--window N] [--json]` | Read-only telemetry summary and reserve/thermal suggestions |
 | `silicon-sched demo [--json]`, `simulate [--json]` | Synthetic scenarios (no live hardware/state) |
 | `silicon-sched serve [--host 127.0.0.1] [--port 11490] [--policy FILE] [--allow-non-loopback]` | Hardened loopback HTTP API |
@@ -387,9 +426,16 @@ errors (exit 4). See [`examples/config.toml`](examples/config.toml).
 
 - **No queue, preemption or fairness.** `priority` is stored for audit only.
   Use Slurm/GPUStack/Ray when you need a real scheduler.
-- **No kernel sandbox.** No cgroups, seccomp, namespaces, rlimits, NUMA/CPU
-  affinity, power caps, or model unload. Use `systemd-run --scope` or
-  containers for enforcement; use `taskset`/`numactl` yourself.
+- **Containment is cgroup-only.** `run` can place a job in a cgroup v2 scope
+  (`systemd --user` transient service or a delegated cgroupfs subtree) and kill
+  every process in it, with optional `MemoryMax`/`TasksMax`/`AllowedCPUs`.
+  This is not a full sandbox: there is no seccomp, user/mount/network/PID
+  namespace, filesystem confinement, rlimits, NUMA pinning, device cgroup, or
+  power cap. `cgroupfs` attachment happens immediately after spawn (tiny race
+  before the child is moved), requires write delegation from systemd, and
+  records resource-limit warnings if controllers cannot be enabled. `auto`
+  falls back to the first available backend and warns; check
+  `doctor --containment`.
 - **No model introspection.** VRAM demand is user-supplied. The budget is a
   documented heuristic (5% compute buffer, 20% KV cache for LLM/MoE) unless
   `compute_buffer_mib` / `kv_cache_vram_mib` are given. GGUF layer shapes, KV
@@ -449,5 +495,7 @@ topologies).
 MIT — see [`LICENSE`](LICENSE). Citation metadata is in
 [`CITATION.cff`](CITATION.cff). Security policy: [`SECURITY.md`](SECURITY.md).
 Contributions: [`CONTRIBUTING.md`](CONTRIBUTING.md). Release notes:
-[`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md) (current) and
-[`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md).
+[`docs/RELEASE_NOTES_v0.6.0.md`](docs/RELEASE_NOTES_v0.6.0.md) (current),
+[`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md) and
+[`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md). Roadmap:
+[`docs/ROADMAP.md`](docs/ROADMAP.md).

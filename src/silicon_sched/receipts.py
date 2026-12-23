@@ -262,6 +262,9 @@ def build_receipt(
     seq: int = 1,
     key_id: str | None = None,
     fencing_epoch: int | None = None,
+    containment: Mapping[str, Any] | None = None,
+    binary: Mapping[str, Any] | None = None,
+    wait_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a complete, hashed receipt document (unsigned until signing)."""
     if engine not in ENGINES:
@@ -302,6 +305,12 @@ def build_receipt(
         "exit_code": int(exit_code),
         "duration_s": round(float(duration_s), 3),
     }
+    if containment is not None:
+        doc["containment"] = sanitize_data(dict(containment))
+    if binary is not None:
+        doc["binary"] = sanitize_data(dict(binary))
+    if wait_status is not None:
+        doc["wait_status"] = sanitize_data(dict(wait_status))
     doc["receipt_hash"] = compute_receipt_hash(doc)
     return doc
 

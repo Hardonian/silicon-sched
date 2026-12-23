@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "silicon-sched"
-version = "0.5.1"
+version = "0.6.0"
 description = "Capability-aware GPU placement planner and lease-managed supervised launcher for single-host mixed multi-GPU + big-RAM AI rigs."
 readme = "README.md"
 requires-python = ">=3.11"

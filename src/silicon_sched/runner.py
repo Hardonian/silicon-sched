@@ -19,16 +19,21 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 from .capabilities import build_visibility_env
+from .containment import ContainmentError, Scope, open_scope
 from .lease import LeaseManager
 from .models import AdmissionDenied, GPUDevice, Lease, Topology, Workload
 from .probe import ProbeError, probe_live_outcome
@@ -93,6 +98,9 @@ class RunResult:
     warnings: tuple[str, ...] = ()
     process_tree_alive: bool = False
     fencing_epoch: int = 0
+    containment: dict[str, Any] = field(default_factory=dict)
+    binary: dict[str, Any] = field(default_factory=dict)
+    wait_status: dict[str, Any] = field(default_factory=dict)
 
 
 def build_child_env(
@@ -167,30 +175,93 @@ def _killpg(pgid: int, sig: int) -> None:
         os.killpg(pgid, sig)
 
 
-def _terminate(proc: subprocess.Popen[bytes], grace_s: float) -> bool:
-    """Terminate the child and every process in its group.
+def _signal_pidfd(pidfd: int | None, sig: int) -> None:
+    if pidfd is None or not hasattr(signal, "pidfd_send_signal"):
+        return
+    with contextlib.suppress(OSError):
+        signal.pidfd_send_signal(pidfd, sig)
 
-    Returns ``True`` only when the process group has no survivors. A surviving
-    group is never hidden: the caller keeps the lease instead of releasing it.
+
+def _open_pidfd(pid: int) -> int | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        return int(os.pidfd_open(pid))
+    except (OSError, AttributeError):
+        return None
+
+
+def _executable_available(name: str, env: Mapping[str, str]) -> bool:
+    candidate = Path(name) if "/" in name else None
+    if candidate is not None:
+        return candidate.is_file() and os.access(candidate, os.X_OK)
+    search_path = env.get("PATH") or os.environ.get("PATH")
+    return shutil.which(name, path=search_path) is not None
+
+
+def _binary_fingerprint(command: Sequence[str]) -> dict[str, Any]:
+    """Fingerprint the executable by SHA-256; never store a home path."""
+    raw = command[0] if command else ""
+    name = Path(raw).name if "/" in raw else raw
+    resolved = raw if "/" in raw else shutil.which(raw)
+    info: dict[str, Any] = {"name": name, "resolved": bool(resolved), "sha256": None}
+    if resolved:
+        try:
+            digest = hashlib.sha256()
+            with open(resolved, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            info["sha256"] = digest.hexdigest()
+        except OSError:
+            info["sha256"] = None
+    return info
+
+
+def _terminate(
+    proc: subprocess.Popen[bytes],
+    grace_s: float,
+    *,
+    scope: Scope | None = None,
+    pidfd: int | None = None,
+) -> bool:
+    """Terminate the child and every process in its group and scope.
+
+    Returns ``True`` only when neither the process group nor the containment
+    scope has survivors. A surviving tree is never hidden: the caller keeps
+    the lease instead of releasing it.
     """
     pgid = proc.pid
     grace = max(grace_s, 0.0)
     deadline = time.monotonic() + grace
+    scoped = scope is not None and scope.backend != "none"
+    if scoped and scope is not None:
+        scope.signal_all(signal.SIGTERM)
     if proc.poll() is None or _pgid_alive(pgid):
         _killpg(pgid, signal.SIGTERM)
+        _signal_pidfd(pidfd, signal.SIGTERM)
     if proc.poll() is None:
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=grace)
-    while time.monotonic() < deadline and _pgid_alive(pgid):
+    while time.monotonic() < deadline and (
+        _pgid_alive(pgid) or (scoped and scope is not None and scope.alive())
+    ):
         time.sleep(PGID_POLL_S)
-    if proc.poll() is None or _pgid_alive(pgid):
+    still_alive = (
+        proc.poll() is None or _pgid_alive(pgid) or (scoped and scope is not None and scope.alive())
+    )
+    if still_alive:
+        if scoped and scope is not None:
+            scope.kill()
         _killpg(pgid, signal.SIGKILL)
+        _signal_pidfd(pidfd, signal.SIGKILL)
         if proc.poll() is None:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
-    if _pgid_alive(pgid):
-        return _wait_pgid_gone(pgid, 5.0)
-    return True
+    scope_gone = True
+    if scoped and scope is not None:
+        scope_gone = scope.wait_gone(5.0)
+    pgid_gone = _wait_pgid_gone(pgid, 5.0) if _pgid_alive(pgid) else True
+    return proc.poll() is not None and pgid_gone and scope_gone
 
 
 def _trip_from_samples(
@@ -311,6 +382,12 @@ def run_supervised(
     max_telemetry_failures: int = DEFAULT_MAX_TELEMETRY_FAILURES,
     reserve_hysteresis_mib: int = DEFAULT_RESERVE_HYSTERESIS_MIB,
     pre_spawn: Callable[[], str | None] | None = None,
+    containment: str = "auto",
+    containment_memory_max_mib: int | None = None,
+    containment_pids_max: int | None = None,
+    containment_cpuset: str | None = None,
+    containment_cgroup_root: str | Path | None = None,
+    containment_unit: str | None = None,
 ) -> RunResult:
     """Run ``command`` under a lease with fail-closed supervision."""
     if not command:
@@ -367,12 +444,68 @@ def run_supervised(
                 warnings=(denial,),
             )
 
+    binary_info = _binary_fingerprint(command)
+    if not _executable_available(command[0], env):
+        manager.release(lease.lease_id, reason="spawn_error", healthy=False)
+        return RunResult(
+            exit_code=1,
+            lease_id=lease.lease_id,
+            selected_uuids=lease.uuids,
+            stop_reason="spawn_error",
+            duration_s=0.0,
+            released=True,
+            warnings=(f"spawn failed: executable not found: {command[0]}",),
+            fencing_epoch=lease.fencing_epoch,
+            containment={"backend": "none", "enforced": False},
+            binary=binary_info,
+            wait_status={},
+        )
+
+    scope: Scope | None = None
+    try:
+        scope = open_scope(
+            list(command),
+            backend=containment,
+            memory_max_mib=containment_memory_max_mib,
+            pids_max=containment_pids_max,
+            cpuset=containment_cpuset,
+            environment=env,
+            cgroup_root=containment_cgroup_root,
+            unit=containment_unit,
+        )
+    except ContainmentError as exc:
+        manager.release(lease.lease_id, reason="containment_failed", healthy=False)
+        return RunResult(
+            exit_code=1,
+            lease_id=lease.lease_id,
+            selected_uuids=lease.uuids,
+            stop_reason="containment_failed",
+            duration_s=0.0,
+            released=True,
+            warnings=(f"containment failed: {exc}",),
+            fencing_epoch=lease.fencing_epoch,
+            containment={"backend": containment, "enforced": False, "error": str(exc)},
+        )
+    warnings.extend(scope.warnings)
+    spawn_argv = scope.argv if scope is not None else list(command)
+    spawn_env = dict(env)
+    if scope is not None and scope.backend == "systemd":
+        # Only the launcher (systemd-run) needs the session bus; the service
+        # child receives the allowlisted env through the trampoline.
+        for key in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            value = os.environ.get(key)
+            if value:
+                spawn_env[key] = value
+
     started_mono = float(mono_fn())
     proc: subprocess.Popen[bytes] | None = None
+    pidfd: int | None = None
     exit_code = 1
     stop_reason = "exited"
     released = False
     tree_clean = True
+    cleanup_warnings: list[str] = []
+    wait_status: dict[str, Any] = {}
     peak_state = _PeakState(
         vram_used={uuid: 0 for uuid in lease.uuids},
         temp={
@@ -386,8 +519,8 @@ def run_supervised(
     try:
         try:
             proc = subprocess.Popen(
-                list(command),
-                env=env,
+                spawn_argv,
+                env=spawn_env,
                 shell=False,
                 start_new_session=True,
                 preexec_fn=_pdeathsig_preexec if sys.platform == "linux" else None,
@@ -398,6 +531,17 @@ def run_supervised(
             warnings.append(f"spawn failed: {exc}")
 
         if proc is not None:
+            pidfd = _open_pidfd(proc.pid)
+            if scope is not None and scope.active:
+                if scope.attach(proc.pid):
+                    ref = scope.ref()
+                    if ref is not None:
+                        manager.attach_containment(lease.lease_id, ref)
+                else:
+                    warnings.append(
+                        "containment scope did not receive the child process; "
+                        "process-group cleanup remains active"
+                    )
             last_heartbeat = float(now_fn())
             consecutive_failures = 0
             while True:
@@ -453,16 +597,25 @@ def run_supervised(
                         break
                     last_heartbeat = now
                 time.sleep(max(poll_interval_s, 0.0))
-            tree_clean = _terminate(proc, grace_s)
+            tree_clean = _terminate(proc, grace_s, scope=scope, pidfd=pidfd)
             rc = proc.wait()
+            wait_status = {
+                "returncode": rc,
+                "kind": "exited" if rc >= 0 else "signaled",
+                "signal": None if rc >= 0 else -rc,
+            }
             # Terminated by the supervisor uses the SIGTERM convention (143).
             exit_code = (rc if rc >= 0 else 128 - rc) if stop_reason == "exited" else 143
             if not tree_clean:
                 stop_reason = "process_tree_survived"
                 exit_code = 1
     finally:
-        if proc is not None and (proc.poll() is None or _pgid_alive(proc.pid)):
-            tree_clean = _terminate(proc, grace_s) and tree_clean
+        if proc is not None and (
+            proc.poll() is None
+            or _pgid_alive(proc.pid)
+            or (scope is not None and scope.active and scope.alive())
+        ):
+            tree_clean = _terminate(proc, grace_s, scope=scope, pidfd=pidfd) and tree_clean
         if tree_clean:
             released = manager.release(
                 lease.lease_id,
@@ -472,6 +625,12 @@ def run_supervised(
         else:
             stop_reason = "process_tree_survived"
             released = False
+        if scope is not None:
+            cleanup_warnings.extend(scope.cleanup())
+        if pidfd is not None:
+            with contextlib.suppress(OSError):
+                os.close(pidfd)
+    warnings.extend(cleanup_warnings)
 
     if telemetry_recorder is not None:
         pp_tok_s: float | None = None
@@ -512,4 +671,7 @@ def run_supervised(
         warnings=tuple(warnings),
         process_tree_alive=not tree_clean,
         fencing_epoch=lease.fencing_epoch,
+        containment=scope.describe() if scope is not None else {"backend": "none"},
+        binary=binary_info,
+        wait_status=wait_status,
     )

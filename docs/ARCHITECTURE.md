@@ -34,7 +34,8 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
 | `probe.py` | Read-only probes under a hard join deadline (`ProbeOutcome` separates "no GPU" from "probe failed" and carries warnings); conservative P2P (`no_p2p` unless declared); Apple unified memory estimated at 75% (`memory_model=unified_estimated`). |
 | `scheduler.py` | Pure deterministic placement: hard filters (capability, cooldown, VRAM, instant/projected ceiling), weighted scoring, single / multi-GPU split / RAM-offload fallback, exact per-GPU reasons. |
 | `lease.py` | File-backed lease store: `flock` with inode verification, shared reader locks, atomic `0600` writes, boot-id + PID start-time identity, monotonic TTL, fencing epochs, bounded cooldown markers that admission actually reads. |
-| `runner.py` | Supervised process runner: lease, allowlisted env, device-visibility vars, new session + PDEATHSIG, process-group kill with PGID verification, fail-closed telemetry, slope trip, lease-loss handling. |
+| `runner.py` | Supervised process runner: lease, allowlisted env, device-visibility vars, new session + PDEATHSIG, cgroup containment scope, pidfd/process-group kill with PGID + scope verification, fail-closed telemetry, slope trip, lease-loss handling. |
+| `containment.py` | cgroup v2 containment: capability detection (`systemd --user` / delegated `cgroupfs` / `none`), transient service-unit argv with env trampoline, cgroupfs scope lifecycle (`cgroup.kill`), scope refs, stale-scope liveness and termination. |
 | `receipts.py` | Tamper-evident signed audit log: schema 1.1, hash chain, `seq`, `key_id`, `fencing_epoch`, HMAC-SHA256, `O_APPEND` log, verification with `authenticated`, truncation anchors. |
 | `policy.py` | Deterministic TOML policy gate (pre-exec lint): `local_only` (argv + repo flags + env), `allowed_model_roots` for every model path in argv, precision/thermal/offload rules, `deny_by_default` + `allowed_engines` + `allowed_flags`. |
 | `api.py` | Hardened loopback-only `http.server`: timeouts, body limit, content-type, concurrency semaphore, `Host`/`Origin` validation, masking, re-probing topology cache, JSON request logs. |
@@ -127,6 +128,46 @@ cooldown file.**
   exceeds `allocated + reserve + 1 GiB` hysteresis; `timeout` via monotonic
   `max_seconds`; `policy_denied` / `mixed_vendor_refused` before spawn.
 - `--dry-run` plans without acquiring a lease or spawning.
+
+### 5b. Containment and fencing (v0.6)
+
+- **Backends:** `auto` prefers `systemd --user` transient service units
+  (`systemd-run --unit=... --collect --wait --pipe --quiet` with
+  `MemoryMax`/`TasksMax`/`AllowedCPUs`), falls back to a delegated writable
+  cgroup v2 subtree (`cgroupfs`), then `none` with a warning. Explicit
+  `systemd`/`cgroupfs` fail closed (`containment_failed`, exit 1) instead of
+  silently downgrading.
+- **systemd service env:** the unit runs `sys.executable -I -c <trampoline>
+  <env-file> <cmd...>`. The trampoline reads the `0600` JSON env file, deletes
+  it, clears the service manager's environment and `execvpe`s the command, so
+  the child env is exactly the allowlist (and secret values never appear in
+  argv). The systemd-run client gets only `XDG_RUNTIME_DIR` /
+  `DBUS_SESSION_BUS_ADDRESS` from the host env.
+- **cgroupfs scope:** creates `silicon-sched-<hex>` under the detected
+  delegated root, enables `memory`/`pids`/`cpuset` controllers when allowed
+  (warns when not), writes the requested limits, moves the child in right
+  after spawn (small race, documented), and terminates with `cgroup.kill` plus
+  signal fallback.
+- **Termination:** `_terminate` signals the scope (SIGTERM), then the process
+  group and pidfd, waits the grace period, then kills the scope (`cgroup.kill`
+  or `systemctl kill`/`stop`) and the process group; it returns clean only when
+  the child is reaped, the PGID has no live processes and the scope has no
+  live processes (zombies excluded).
+- **Fencing:** after spawn, the runner records `{"backend", "target", "root"?}`
+  on the lease via `LeaseManager.attach_containment`. On stale-lease handling,
+  a lease whose containment ref still has live processes is retained as a
+  fence: `acquire` refuses with `fence_holder_alive:<uuid>` (advice: run
+  `doctor --fix`), `reap()` keeps it, `doctor` reports it, and
+  `doctor --fix` calls `kill_ref()` (cgroup.kill / systemctl stop) before
+  reaping. Stale leases without a live scope are reaped as before.
+- **Receipts:** optional `containment` (backend/target/enforced/attached/limits/
+  warnings), `binary` (`name`, `sha256`, `resolved`; home paths never stored)
+  and `wait_status` (`returncode`, `kind`, `signal`) fields are hashed into the
+  receipt. The HTTP `/v1/leases` view strips the containment `root` path.
+- **Doctor:** `doctor --containment` reports `effective` backend plus
+  availability/reason for `systemd --user` and `cgroupfs`.
+- **Non-goals unchanged:** no seccomp, namespaces, filesystem/network
+  confinement, rlimits, device cgroup or NUMA pinning.
 
 ### 6. Device visibility and multi-vendor
 

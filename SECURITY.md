@@ -31,11 +31,20 @@ What v0.5.x actually enforces (each covered by tests):
   `OPENAI_*`, `ANTHROPIC_*`, `AWS_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH` are
   stripped unless explicitly opted in; remote endpoint/proxy variables are
   stripped when `privacy_tier = "local_only"`.
-- **Process-group containment.** Children start in a new session, request
-  `PR_SET_PDEATHSIG` on Linux, and are terminated as a process group
-  (`SIGTERM -> grace -> SIGKILL`). The lease is released only after the process
-  group has no survivors; a surviving group keeps the lease and reports
-  `process_tree_survived`. A failed lease renewal terminates the job.
+- **Process-group and cgroup containment.** Children start in a new session,
+  request `PR_SET_PDEATHSIG` on Linux, and are terminated as a process group
+  (`SIGTERM -> grace -> SIGKILL`). With `--containment auto` (default) or
+  `systemd`, the job runs in a transient `systemd --user` service unit
+  (`MemoryMax`/`TasksMax`/`AllowedCPUs` optional); with `cgroupfs`, in a child
+  cgroup under a delegated writable cgroup v2 subtree using `cgroup.kill`.
+  systemd services receive the allowlisted environment through a Python
+  trampoline that reads a `0600` env file, deletes it, clears the user
+  manager's environment and `execvpe`s the command. The lease is released only
+  after the process group and containment scope have no live processes; a
+  surviving tree keeps the lease and reports `process_tree_survived`. A failed
+  lease renewal terminates the job. Stale leases whose containment scope is
+  still alive stay in the store as fences (`fence_holder_alive`) and block
+  admission until `doctor --fix` kills the scope.
 - **Fail-closed supervision.** Probe failures and timeouts are distinct from
   "no GPU". `nvidia-smi` and other probes run under a hard join deadline in a
   watcher thread so a D-state hang cannot wedge the runner. Three consecutive
@@ -88,11 +97,14 @@ Explicit non-goals / out of scope:
 - **Host compromise or root.** A local user who can write the state directory
   can forge leases; root can do anything, including forging receipts and
   reading the signing key from the environment.
-- **Hostile child processes.** There are no cgroups, seccomp filters,
-  namespaces, rlimits, or device controllers. A deliberately hostile child can
-  ignore `CUDA_VISIBLE_DEVICES`, escape process-group cleanup, or open its own
-  network connections. Use `systemd-run --scope`, containers, or a dedicated
-  user for hostile workloads.
+- **Hostile child processes.** Containment is cgroup-based only: no seccomp
+  filters, user/mount/network/PID namespaces, filesystem confinement, rlimits,
+  NUMA pinning, power caps, or device cgroup. A deliberately hostile child can
+  still ignore `CUDA_VISIBLE_DEVICES` or open its own network connections, and
+  a hostile child that outruns the post-spawn `cgroupfs` attach (before it is
+  moved into the scope) is not contained by that scope. `systemd` mode requires
+  a reachable `systemd --user` manager; without it `auto` degrades to
+  `cgroupfs` or `none` and warns.
 - **Userspace TOCTOU.** Model path checks happen before `exec`; the engine
   reopens paths itself. There is no `openat2`/fd-passing to external binaries.
 - **Receipt provenance.** Same-host HMAC proves integrity to a holder of the

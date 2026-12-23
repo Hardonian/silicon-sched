@@ -255,6 +255,11 @@ class _Handler(BaseHTTPRequestHandler):
                     for key, value in allocations.items()
                 }
             clean.pop("command_preview", None)
+            containment = clean.get("containment")
+            if isinstance(containment, Mapping):
+                clean["containment"] = {
+                    key: value for key, value in containment.items() if key != "root"
+                }
             redacted_leases.append(clean)
         redacted = dict(status)
         redacted["leases"] = redacted_leases

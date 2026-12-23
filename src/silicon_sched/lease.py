@@ -32,11 +32,13 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from .canonical import sanitize_argv, sanitize_string, sha256_hex
+from .containment import kill_ref, ref_active
 from .models import AdmissionDenied, Lease, Topology, Workload
 from .scheduler import plan_placement, reserved_by_uuid
 
@@ -206,6 +208,7 @@ class LeaseManager:
         boot_id_fn: Callable[[], str] = current_boot_id,
         allow_unreliable_fs: bool = False,
         cooldown_window_s: float = DEFAULT_COOLDOWN_WINDOW_S,
+        containment_alive: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> None:
         self.store_path = Path(store_path)
         self.lock_path = self.store_path.with_name(self.store_path.name + ".lock")
@@ -225,6 +228,9 @@ class LeaseManager:
         self._lease_id_factory = lease_id_factory
         self._boot_id_fn = boot_id_fn
         self._cooldown_window_s = max(float(cooldown_window_s), 0.0)
+        self._containment_alive: Callable[[Mapping[str, Any]], bool] = (
+            containment_alive if containment_alive is not None else ref_active
+        )
         self._thread_lock = _thread_lock_for(self.store_path)
         self.lock_fs = detect_unreliable_lock_fs(self.store_path.parent)
         if self.lock_fs is not None and not allow_unreliable_fs:
@@ -541,13 +547,20 @@ class LeaseManager:
             raw_leases, fences = self._read_store_doc_unlocked()
         now = self._now()
         active, stale = self._classify(raw_leases, now)
-        stale_reasons = {lease.lease_id: reasons for lease, reasons in stale}
+        stale_reasons: dict[str, list[str]] = {}
+        for stale_lease, stale_reason_list in stale:
+            reason_list = list(stale_reason_list)
+            if stale_lease.containment is not None and self._containment_alive(
+                stale_lease.containment
+            ):
+                reason_list.append("fence_holder_alive")
+            stale_reasons[stale_lease.lease_id] = reason_list
         leases_payload: list[dict[str, Any]] = []
         for lease in raw_leases:
             entry = lease.to_dict()
-            reasons = stale_reasons.get(lease.lease_id)
-            entry["state"] = "stale" if reasons else "active"
-            entry["stale_reasons"] = reasons or []
+            entry_reasons = stale_reasons.get(lease.lease_id)
+            entry["state"] = "stale" if entry_reasons else "active"
+            entry["stale_reasons"] = entry_reasons or []
             entry["expires_at"] = lease.expires_at
             leases_payload.append(entry)
         return {
@@ -608,13 +621,26 @@ class LeaseManager:
             mono = self._mono()
             leases, fences = self._read_store_doc_unlocked()
             active, stale = self._classify(leases, now)
-            if stale:
-                self._write_store_unlocked(active, fences)
-                for lease, reasons in stale:
+            stale_fenced: list[tuple[Lease, list[str]]] = []
+            stale_reapable: list[tuple[Lease, list[str]]] = []
+            for stale_lease, stale_reasons in stale:
+                containment = stale_lease.containment
+                if containment is not None and self._containment_alive(containment):
+                    stale_fenced.append((stale_lease, [*stale_reasons, "fence_holder_alive"]))
+                else:
+                    stale_reapable.append((stale_lease, stale_reasons))
+            if stale_reapable:
+                retained = active + [lease for lease, _ in stale_fenced]
+                self._write_store_unlocked(retained, fences)
+                for lease, reasons in stale_reapable:
                     self._audit("reap", lease_id=lease.lease_id, reasons=reasons)
 
+            held = active + [lease for lease, _ in stale_fenced]
+            fenced_uuids = sorted(
+                {uuid_str for lease, _ in stale_fenced for uuid_str in lease.uuids}
+            )
             cooldown_uuids = self._active_cooldown_uuids_unlocked(now)
-            receipt = plan_placement(topology, workload, active, cooldown_uuids=cooldown_uuids)
+            receipt = plan_placement(topology, workload, held, cooldown_uuids=cooldown_uuids)
             if not receipt.ok:
                 # Failed-Admission Cooldown Invariant: only the audit log may be
                 # touched here. cooldown_path is deliberately untouched.
@@ -623,19 +649,26 @@ class LeaseManager:
                     for entry in receipt.rejected_candidates
                     for reason in entry.get("reasons", [])
                 ]
+                flattened.extend(f"fence_holder_alive:{uuid_str}" for uuid_str in fenced_uuids)
                 self._audit(
                     "admission_denied",
                     workload_id=workload.id,
                     priority=workload.priority,
                     reasons=flattened,
                 )
+                advice = receipt.advice
+                if fenced_uuids:
+                    advice = (
+                        "a stale lease still owns a live containment scope; run "
+                        "`silicon-sched doctor --fix` to terminate it before admitting again"
+                    )
                 return AdmissionDenied(
                     workload_id=workload.id,
                     priority=workload.priority,
                     reasons=tuple(flattened),
                     rejected_candidates=receipt.rejected_candidates,
-                    advice=receipt.advice,
-                    active_lease_ids=tuple(lease.lease_id for lease in active),
+                    advice=advice,
+                    active_lease_ids=tuple(lease.lease_id for lease in held),
                 )
 
             reserved = reserved_by_uuid(active)
@@ -671,7 +704,7 @@ class LeaseManager:
                 expires_at_mono=mono + float(workload.ttl_s),
                 fencing_epoch=max_epoch,
             )
-            self._write_store_unlocked([*active, lease], fence_epochs)
+            self._write_store_unlocked([*held, lease], fence_epochs)
             self._audit(
                 "acquire",
                 lease_id=lease.lease_id,
@@ -714,6 +747,7 @@ class LeaseManager:
                             pid_starttime=lease.pid_starttime or pid_starttime_ticks(lease.pid),
                             expires_at_mono=mono + float(lease.ttl_s),
                             fencing_epoch=lease.fencing_epoch,
+                            containment=lease.containment,
                         )
                     )
                 else:
@@ -722,6 +756,33 @@ class LeaseManager:
                 return False
             self._write_store_unlocked(renewed, fences)
             self._audit("renew", lease_id=lease_id, started_at=now)
+            return True
+
+    def attach_containment(self, lease_id: str, containment: Mapping[str, Any] | None) -> bool:
+        """Record the containment scope that fences this lease's devices."""
+        with self._locked():
+            leases, fences = self._read_store_doc_unlocked()
+            updated: list[Lease] = []
+            found = False
+            for lease in leases:
+                if lease.lease_id == lease_id:
+                    found = True
+                    updated.append(
+                        replace(
+                            lease,
+                            containment=None if containment is None else dict(containment),
+                        )
+                    )
+                else:
+                    updated.append(lease)
+            if not found:
+                return False
+            self._write_store_unlocked(updated, fences)
+            self._audit(
+                "attach_containment",
+                lease_id=lease_id,
+                containment=None if containment is None else dict(containment),
+            )
             return True
 
     def release(self, lease_id: str, *, reason: str = "completed", healthy: bool = True) -> bool:
@@ -746,16 +807,24 @@ class LeaseManager:
             return True
 
     def reap(self) -> list[dict[str, Any]]:
-        """Remove dead-PID, reused-PID, boot-mismatched and TTL-expired leases."""
+        """Remove dead-PID, reused-PID, boot-mismatched and TTL-expired leases.
+
+        A stale lease whose recorded containment scope still has live processes
+        is retained as a fence: its devices stay blocked until the scope is
+        killed (``doctor --fix``) so a surviving job can never be double-booked.
+        """
         with self._locked():
             now = self._now()
             leases, fences = self._read_store_doc_unlocked()
             active, stale = self._classify(leases, now)
             if not stale:
                 return []
-            self._write_store_unlocked(active, fences)
+            retained: list[Lease] = list(active)
             reaped: list[dict[str, Any]] = []
             for lease, reasons in stale:
+                if lease.containment is not None and self._containment_alive(lease.containment):
+                    retained.append(lease)
+                    continue
                 self._audit("reap", lease_id=lease.lease_id, reasons=reasons)
                 reaped.append(
                     {
@@ -765,6 +834,8 @@ class LeaseManager:
                         "reasons": reasons,
                     }
                 )
+            if reaped or len(retained) != len(leases):
+                self._write_store_unlocked(retained, fences)
             return reaped
 
     # --------------------------------------------------------------- health
@@ -795,12 +866,15 @@ class LeaseManager:
                 issues.append({"code": "corrupt_store", "detail": str(exc)})
         active, stale = ([], []) if corrupt else self._classify(leases, now)
         for lease, reasons in stale:
+            detail_reasons = list(reasons)
+            if lease.containment is not None and self._containment_alive(lease.containment):
+                detail_reasons.append("fence_holder_alive")
             issues.append(
                 {
                     "code": "stale_lease",
                     "detail": (
                         f"{lease.lease_id} ({lease.workload_id}) pid={lease.pid}: "
-                        f"{', '.join(reasons)}"
+                        f"{', '.join(detail_reasons)}"
                     ),
                 }
             )
@@ -849,6 +923,16 @@ class LeaseManager:
                 fixed.append(f"quarantined corrupt store to {backup.name}")
                 scan = self._scan(now)
             if scan["stale"]:
+                killed = 0
+                for stale_lease, _reasons in scan["stale"]:
+                    if (
+                        stale_lease.containment is not None
+                        and self._containment_alive(stale_lease.containment)
+                        and kill_ref(stale_lease.containment)
+                    ):
+                        killed += 1
+                if killed:
+                    fixed.append(f"killed {killed} live containment scope(s) from stale lease(s)")
                 reaped = self.reap()
                 fixed.append(f"reaped {len(reaped)} stale lease(s)")
             if scan["tmp_files"]:

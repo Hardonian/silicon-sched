@@ -7,11 +7,14 @@ memory physics, engine-native supervision, and a verifiable audit trail.
 **Not:** a cluster scheduler, a model server, a multi-tenant cloud platform, or
 a security boundary against root.
 
-Current state: v0.5.1 (single-host placement planner + lease-managed supervised
-launcher; stdlib runtime, NVIDIA capability matrix, hardened loopback API,
-signed audit log, 337 tests). Known P1 gaps from the v0.4.0 red-team audit are
-the spine of this roadmap: real containment, model introspection, lease
-fencing, queue semantics, engine probing, off-host signatures.
+Current state: v0.6.0 (single-host placement planner + lease-managed supervised
+launcher with cgroup v2 containment and stale-scope fencing; stdlib runtime,
+NVIDIA capability matrix, hardened loopback API, signed audit log). Known P1
+gaps from the v0.4.0 red-team audit are the spine of this roadmap: model
+introspection, queue semantics, engine probing, off-host signatures.
+
+Status: **v0.6.0 shipped** (containment & identity). Next cut: v0.7.0 (model
+physics: GGUF parser + budget model + engine probe cache).
 
 ## Strategy
 
@@ -191,7 +194,7 @@ the product.
 1. **v0.6 containment sprint** — cgroup scope + pidfd fencing + receipt
    binding; chaos tests first.
 2. **GGUF parser + budget model** — ship read-only `plan --from-gguf`, then
-   calibrate on the EPYC rig's five models.
+   calibrate on the 3-GPU rig's five models.
 3. **Engine probe cache + llama-server health/port** — remove the last
    "guessed flags" and fixed-port traps.
 4. Publish v0.6 and v0.7 with a real benchmark artifact; re-run the red-team

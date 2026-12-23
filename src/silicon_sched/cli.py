@@ -19,7 +19,7 @@ import os
 import signal
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import FrameType
@@ -30,6 +30,7 @@ from .api import LOOPBACK_HOSTS, make_server
 from .capabilities import capability_warnings_for_gpus
 from .codegen import CommandPlan, generate_command
 from .config import Config, ConfigError, apply_config, load_config
+from .containment import BACKENDS, detect_capabilities
 from .demo import format_demo, run_demo
 from .explain import build_explanation, format_explanation
 from .lease import (
@@ -118,6 +119,9 @@ def _write_receipt(
     exit_code: int = 0,
     duration_s: float = 0.0,
     fencing_epoch: int | None = None,
+    containment: Mapping[str, Any] | None = None,
+    binary: Mapping[str, Any] | None = None,
+    wait_status: Mapping[str, Any] | None = None,
 ) -> None:
     if not path:
         return
@@ -135,6 +139,9 @@ def _write_receipt(
             exit_code=exit_code,
             duration_s=duration_s,
             fencing_epoch=fencing_epoch,
+            containment=containment,
+            binary=binary,
+            wait_status=wait_status,
         )
         if path.endswith(".jsonl"):
             ReceiptLog(path).append(document)
@@ -720,6 +727,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         strip_remote_env=policy is not None and policy.privacy_tier == "local_only",
         allow_mixed_vendor=bool(args.allow_mixed_vendor),
         pre_spawn=pre_spawn,
+        containment=args.containment,
+        containment_memory_max_mib=args.memory_max_mib,
+        containment_pids_max=args.pids_max,
+        containment_cpuset=args.cpuset_cpus,
     )
     for warning in result.warnings:
         print(f"warning: {warning}", file=sys.stderr)
@@ -752,6 +763,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "duration_s": result.duration_s,
         "released": result.released,
         "fencing_epoch": result.fencing_epoch,
+        "containment": result.containment,
+        "binary": result.binary,
+        "wait_status": result.wait_status,
         "warnings": list(result.warnings),
     }
     if policy_decision is not None:
@@ -792,6 +806,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             exit_code=cli_exit,
             duration_s=result.duration_s,
             fencing_epoch=result.fencing_epoch,
+            containment=result.containment,
+            binary=result.binary,
+            wait_status=result.wait_status,
         )
     return cli_exit
 
@@ -800,6 +817,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     config = _optional_config(args)
     manager = LeaseManager(_resolve_store(args, config))
     report = manager.doctor(fix=bool(args.fix))
+    containment_report: dict[str, Any] | None = None
+    if bool(args.containment):
+        caps = detect_capabilities()
+        containment_report = caps.to_dict()
+        report["containment"] = containment_report
     if args.json:
         print(_json_dump(report))
     else:
@@ -814,6 +836,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"fixed: {item}")
         for issue in report["issues"]:
             print(f"issue [{issue['code']}]: {issue['detail']}")
+        if containment_report is not None:
+            systemd = containment_report["systemd_user"]
+            cgroupfs = containment_report["cgroupfs"]
+            print(f"containment: {containment_report['effective']}")
+            print(
+                f"  systemd --user: {'available' if systemd['available'] else 'unavailable'} "
+                f"({systemd['reason']})"
+            )
+            print(
+                f"  cgroupfs: {'available' if cgroupfs['available'] else 'unavailable'} "
+                f"({cgroupfs['reason']})"
+            )
         if report["ok"] and not report["fixed"]:
             print("no issues found")
     return EXIT_OK if report["ok"] else EXIT_ERROR
@@ -1162,6 +1196,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly pass one host env var to the child (secrets/signing key still blocked)",
     )
     run.add_argument(
+        "--containment",
+        choices=BACKENDS,
+        default="auto",
+        help="process containment backend: auto (systemd -> cgroupfs -> none), systemd, cgroupfs, none",
+    )
+    run.add_argument(
+        "--memory-max-mib",
+        type=int,
+        default=None,
+        help="cgroup memory ceiling for the job (MemoryMax / memory.max)",
+    )
+    run.add_argument(
+        "--pids-max",
+        type=int,
+        default=None,
+        help="cgroup task ceiling for the job (TasksMax / pids.max)",
+    )
+    run.add_argument(
+        "--cpuset-cpus",
+        default=None,
+        metavar="CPUS",
+        help="allowed CPU list for the job (AllowedCPUs / cpuset.cpus), e.g. 0-7",
+    )
+    run.add_argument(
         "--allow-mixed-vendor",
         action="store_true",
         help="allow a multi-GPU placement spanning vendors (device masking is then advisory)",
@@ -1182,6 +1240,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--fix", action="store_true", help="reap stale leases and quarantine corrupt files"
     )
     doctor.add_argument("--json", action="store_true")
+    doctor.add_argument(
+        "--containment",
+        action="store_true",
+        help="also report available containment enforcement (systemd --user / cgroupfs / none)",
+    )
 
     calibrate = sub.add_parser(
         "calibrate",
