@@ -7,14 +7,13 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 import silicon_sched.cli as cli
 from conftest import EXAMPLES, REPO_ROOT, SRC_DIR
 from silicon_sched.cli import main
-from silicon_sched.probe import ProbeError
+from silicon_sched.probe import ProbeOutcome
 
 FRANKENSTEIN = str(EXAMPLES / "frankenstein_3gpu_no_p2p.json")
 IMAGE_WORKLOAD = str(EXAMPLES / "workloads" / "image-gguf.json")
@@ -31,7 +30,7 @@ def _run(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, str,
 def test_version_and_help(capsys: pytest.CaptureFixture[str]) -> None:
     code, out, err = _run(capsys, ["--version"])
     assert code == 0
-    assert "0.4.0" in out
+    assert "0.5.0" in out
     assert err == ""
     code, out, _err = _run(capsys, ["--help"])
     assert code == 0
@@ -65,10 +64,13 @@ def test_probe_mock_text_and_json(capsys: pytest.CaptureFixture[str]) -> None:
 def test_probe_live_failure_is_clean(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def explode() -> Any:
-        raise ProbeError("nvidia-smi not found on PATH")
+    def explode() -> ProbeOutcome:
+        return ProbeOutcome(
+            topology=None,
+            errors=("nvidia probe failed: nvidia-smi not found on PATH",),
+        )
 
-    monkeypatch.setattr(cli, "probe_live", explode)
+    monkeypatch.setattr(cli, "probe_live_outcome", explode)
     code, _out, err = _run(capsys, ["probe"])
     assert code == 4
     assert "nvidia-smi not found" in err
@@ -183,6 +185,8 @@ def test_lease_cli_lifecycle(capsys: pytest.CaptureFixture[str], tmp_path: Path)
             "--store",
             store,
             "--json",
+            "--pid",
+            str(os.getpid()),
         ],
     )
     assert code == 0
@@ -205,7 +209,18 @@ def test_lease_cli_lifecycle(capsys: pytest.CaptureFixture[str], tmp_path: Path)
         }
     )
     code, out, _err = _run(
-        capsys, ["lease", "acquire", heavy, "--topology", FRANKENSTEIN, "--store", store]
+        capsys,
+        [
+            "lease",
+            "acquire",
+            heavy,
+            "--topology",
+            FRANKENSTEIN,
+            "--store",
+            store,
+            "--pid",
+            str(os.getpid()),
+        ],
     )
     assert code == 2
     assert "ADMISSION DENIED" in out
@@ -226,7 +241,18 @@ def test_lease_acquire_denied_json(capsys: pytest.CaptureFixture[str], tmp_path:
     store = str(tmp_path / "state" / "leases.json")
     code, out, _err = _run(
         capsys,
-        ["lease", "acquire", FP8_WORKLOAD, "--topology", FRANKENSTEIN, "--store", store, "--json"],
+        [
+            "lease",
+            "acquire",
+            FP8_WORKLOAD,
+            "--topology",
+            FRANKENSTEIN,
+            "--store",
+            store,
+            "--json",
+            "--pid",
+            str(os.getpid()),
+        ],
     )
     assert code == 2
     payload = json.loads(out)
@@ -441,4 +467,4 @@ def test_module_entrypoint_version() -> None:
         check=False,
     )
     assert proc.returncode == 0
-    assert "silicon-sched 0.4.0" in proc.stdout
+    assert "silicon-sched 0.5.0" in proc.stdout

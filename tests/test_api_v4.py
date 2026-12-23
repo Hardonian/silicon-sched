@@ -15,7 +15,7 @@ import pytest
 
 from conftest import EXAMPLES
 from silicon_sched.api import make_server
-from silicon_sched.canonical import canonical_json
+from silicon_sched.canonical import canonical_json, stable_alias
 from silicon_sched.demo import synthetic_topology
 from silicon_sched.lease import LeaseManager
 from silicon_sched.models import Topology
@@ -151,7 +151,7 @@ def test_v1_plan_applies_policy_and_preserves_store(tmp_path: Path, frankenstein
         assert payload["ok"] is True
         assert payload["exit_code"] == 0
         assert payload["policy_decision"]["allowed"] is True
-        assert payload["selected_uuids"] == ["GPU-synth-p40-24g"]
+        assert payload["selected_uuids"] == [stable_alias("GPU-synth-p40-24g")]
         assert _snapshot(manager.cooldown_path) == (None, None, None)
 
     # Non-loopback bind is still refused even with a policy configured.
@@ -173,6 +173,8 @@ def test_v1_verify_receipt_valid_tampered_and_unsigned(
         before_cooldown = _snapshot(manager.cooldown_path)
 
         monkeypatch.setenv(RECEIPT_KEY_ENV, TEST_KEY)
+        # Without a configured bearer token the HTTP endpoint verifies the hash
+        # chain structurally only; signatures are not checked against the host key.
         status, payload = _request(
             f"{base}/v1/verify-receipt",
             method="POST",
@@ -180,9 +182,10 @@ def test_v1_verify_receipt_valid_tampered_and_unsigned(
         )
         assert status == 200
         assert payload["ok"] is True and payload["valid"] is True
+        assert payload["authenticated"] is False
         assert payload["exit_code"] == 0
         assert payload["receipts_checked"] == 1
-        assert payload["signatures_verified"] == 1
+        assert payload["signatures_verified"] == 0
         assert payload["errors"] == []
 
         tampered = {**signed_first, "exit_code": 42}
@@ -197,7 +200,11 @@ def test_v1_verify_receipt_valid_tampered_and_unsigned(
         assert any("receipt_hash mismatch" in error for error in payload["errors"])
 
         # Signed chain via {"receipts": [...]} body.
-        chained_second = {**signed_second, "prev_receipt_hash": first["receipt_hash"]}
+        chained_second = {
+            **signed_second,
+            "seq": 2,
+            "prev_receipt_hash": signed_first["receipt_hash"],
+        }
         chained_second["receipt_hash"] = compute_receipt_hash(chained_second)
         chained_second = sign_receipt(chained_second, TEST_KEY)
         status, payload = _request(
@@ -208,10 +215,11 @@ def test_v1_verify_receipt_valid_tampered_and_unsigned(
         assert status == 200
         assert payload["valid"] is True
         assert payload["receipts_checked"] == 2
-        assert payload["signatures_verified"] == 2
+        assert payload["signatures_verified"] == 0
+        assert payload["authenticated"] is False
 
         # Broken chain: second prev points at zeros.
-        broken = {**signed_second, "prev_receipt_hash": "0" * 64}
+        broken = {**signed_second, "seq": 2, "prev_receipt_hash": "0" * 64}
         broken["receipt_hash"] = compute_receipt_hash(broken)
         broken = sign_receipt(broken, TEST_KEY)
         status, payload = _request(
@@ -230,16 +238,18 @@ def test_v1_verify_receipt_valid_tampered_and_unsigned(
         )
         assert status == 200
         assert payload["valid"] is True and payload["signatures_verified"] == 0
+        assert payload["authenticated"] is False
 
-        # Signed receipt with no key available is rejected.
+        # A signed receipt is also verified structurally only (no key oracle).
         status, payload = _request(
             f"{base}/v1/verify-receipt",
             method="POST",
             body=json.dumps(signed_first).encode("utf-8"),
         )
         assert status == 200
-        assert payload["valid"] is False
-        assert any("no verification key" in error for error in payload["errors"])
+        assert payload["valid"] is True
+        assert payload["signatures_verified"] == 0
+        assert payload["authenticated"] is False
 
         assert _snapshot(manager.store_path) == before_store
         assert _snapshot(manager.cooldown_path) == before_cooldown

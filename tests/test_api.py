@@ -14,6 +14,7 @@ import pytest
 
 from conftest import EXAMPLES, make_workload
 from silicon_sched.api import make_server
+from silicon_sched.canonical import stable_alias
 from silicon_sched.lease import LeaseManager
 from silicon_sched.models import Lease, Topology
 
@@ -56,8 +57,9 @@ def test_health(api: tuple[str, LeaseManager, Topology]) -> None:
     status, payload = _request(f"{base}/health")
     assert status == 200
     assert payload["ok"] is True
+    assert payload["degraded"] is False
     assert payload["service"] == "silicon-sched"
-    assert payload["version"] == "0.4.0"
+    assert payload["version"] == "0.5.0"
 
 
 def test_status_includes_topology_and_leases(api: tuple[str, LeaseManager, Topology]) -> None:
@@ -81,7 +83,7 @@ def test_plan_returns_receipt(api: tuple[str, LeaseManager, Topology]) -> None:
     assert status == 200
     assert payload["ok"] is True
     assert payload["mode"] == "single_gpu"
-    assert payload["selected_uuids"] == ["GPU-synth-p40-24g"]
+    assert payload["selected_uuids"] == [stable_alias("GPU-synth-p40-24g")]
     assert payload["rejected_candidates"]
 
 
@@ -173,7 +175,7 @@ def test_status_with_corrupt_store_returns_500(api: tuple[str, LeaseManager, Top
     status, payload = _request(f"{base}/status")
     assert status == 500
     assert payload["ok"] is False
-    assert "corrupt" in payload["error"]
+    assert payload["error"] == "lease store error"
 
 
 def test_make_server_refuses_non_loopback(tmp_path: Path, frankenstein: Topology) -> None:

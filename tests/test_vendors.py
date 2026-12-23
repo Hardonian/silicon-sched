@@ -285,8 +285,9 @@ def test_apple_parsers_and_builder() -> None:
     assert gpu.vendor == "apple"
     assert gpu.compute_cap == "m2"
     assert gpu.vram_total_mib == 32768
-    assert gpu.vram_free_mib == 32768
+    assert gpu.vram_free_mib == 24576
     assert gpu.mem_type == "unified"
+    assert gpu.memory_model == "unified_estimated"
     assert gpu.pci_bus_id == "unified"
     assert gpu.reserve_mib == 4096
     assert gpu.bandwidth_gbs == 120.0

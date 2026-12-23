@@ -84,7 +84,7 @@ def test_plan_receipt_out_chain_verify_and_tamper(
     assert not Path(store).exists()
     text = single.read_text(encoding="utf-8")
     doc = json.loads(text)
-    assert doc["schema_version"] == "1.0"
+    assert doc["schema_version"] == "1.1"
     assert doc["signature"]["alg"] == "hmac-sha256"
     assert TEST_KEY not in text
     assert "GPU-synth" not in text

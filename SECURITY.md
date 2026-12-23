@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes (current) |
+| `0.5.x` | Yes (current) |
+| `0.4.x` and older | No |
 
 ## Reporting a vulnerability
 
@@ -17,79 +18,94 @@ You can expect an acknowledgement within a few days.
 
 ## Scope and threat model
 
-silicon-sched is a **local, single-host coordination utility**. It is not a
-security boundary between mutually hostile local users and it is not designed
-for exposure to untrusted networks.
+silicon-sched is a **single-host, local, userspace coordination utility**. It is
+not a security boundary between mutually hostile local users, not a sandbox,
+and not designed for exposure to untrusted networks.
 
-Security-relevant properties that are in scope and tested:
+What v0.5.0 actually enforces (each covered by tests):
 
-- **Loopback-only HTTP API.** `silicon-sched serve` binds `127.0.0.1` by
-  default and refuses any non-loopback host unless `--allow-non-loopback` /
-  `allow_non_loopback=True` is passed explicitly.
-- **No command execution over HTTP.** `POST /plan` accepts only a workload JSON
-  document; unknown fields (including anything resembling a command) are
-  rejected with `400`, and there is no code path from HTTP input to process
-  spawn.
-- **No shell interpolation.** The probe invokes `nvidia-smi`, `rocm-smi`,
-  `xpu-smi`, `sysctl`, `system_profiler`, and `lscpu` by argument list with
-  `shell=False` and a 5-second timeout. The supervised runner and generated
-  commands spawn by argument list, never through a shell.
-- **Device identifiers are masked by default.** `silicon-sched probe` replaces
-  raw device ids with synthetic `dev-<hash>` aliases; raw ids require
-  `--show-uuids`.
-- **Telemetry is opt-in and privacy-preserving.** The JSONL recorder stores
-  only timestamps, workload ids, device classes, hashed aliases, and numeric
-  metrics — never raw UUIDs, PCI ids, hostnames, prompts, model paths, or
-  secrets. `calibrate` is read-only and never edits configs or cooldown files.
-- **Config files are data, not code.** TOML is parsed with `tomllib` and a
-  strict schema; unknown keys and unknown device uuids are rejected.
-- **Read-only HTTP planning endpoints.** `/v1/plan` (GET query params or POST
-  JSON) and `/v1/leases` only read the store; they never write leases, reap,
-  or touch the cooldown file. Query parameters are allow-listed (`preset`,
-  `workload`) and no endpoint reads arbitrary filesystem paths.
-- **Tag release workflow is injection-safe.** `.github/workflows/release.yml`
-  passes `github.ref_name` via `env:` (never interpolated into a shell/Python
-  program), pins every action to a 40-character commit SHA, and declares
-  `permissions: contents: read`. No publishing secrets are used.
-- **Receipts contain no raw identifiers or secrets.** Receipts record devices
-  as `dev-<8hex>` aliases, mask PCI addresses, redact home paths to `<home>`,
-  and never include prompts, model contents, or signing keys. HMAC signing
-  keys are read only from `SILICON_SCHED_RECEIPT_KEY`.
-- **Receipt logs use atomic, owner-only writes.** Single-file and JSONL log
-  writers use temp file + `fsync` + `os.replace`, `0600` permissions,
-  `fcntl.flock` on a lock file, and validate the existing hash chain before
-  appending (a tampered log is refused).
-- **Policy paths are checked, not trusted.** `allowed_model_roots` rejects
-  URL schemes, NUL bytes, `..` traversal components, and symlinks resolving
-  outside the allowed roots. It is an evaluation-time check, not a process
-  sandbox; use OS-level isolation for hostile workloads.
-- **Verify/replay are offline.** `verify-receipt`, `replay`, `GET /v1/policy`
-  and `POST /v1/verify-receipt` do not read arbitrary filesystem paths from
-  requests, do not mutate lease/cooldown state, and do not contact the
-  network.
-- **Bounded request bodies.** The HTTP API reads at most 1 MiB per request.
-- **Owner-only state files.** Lease store, cooldown file, and lock file are
-  written with mode `0600` on POSIX systems, and store writes are atomic
-  (temp file + `fsync` + `os.replace`).
+- **Child environment allowlist.** `run` spawns with only `PATH`, `HOME`,
+  `TMPDIR`, `LANG`, `LC_ALL`, `TERM`, `USER`, `LOGNAME` from the parent, plus
+  explicit `--env-pass KEY` entries and the device-visibility variables. The
+  receipt signing key can never be passed. `HF_TOKEN`, `HF_ENDPOINT`,
+  `OPENAI_*`, `ANTHROPIC_*`, `AWS_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH` are
+  stripped unless explicitly opted in; remote endpoint/proxy variables are
+  stripped when `privacy_tier = "local_only"`.
+- **Process-group containment.** Children start in a new session, request
+  `PR_SET_PDEATHSIG` on Linux, and are terminated as a process group
+  (`SIGTERM -> grace -> SIGKILL`). The lease is released only after the process
+  group has no survivors; a surviving group keeps the lease and reports
+  `process_tree_survived`. A failed lease renewal terminates the job.
+- **Fail-closed supervision.** Probe failures and timeouts are distinct from
+  "no GPU". `nvidia-smi` and other probes run under a hard join deadline in a
+  watcher thread so a D-state hang cannot wedge the runner. Three consecutive
+  telemetry failures stop the job with `telemetry_lost`.
+- **Secret scrubbing.** `--api-key`, `--hf-token`, `--token`, `--password`,
+  `Authorization:` headers, `Bearer`/`Basic` tokens, URL `user:pass@`
+  credentials, `-p`/`--prompt` values and known secret shapes are redacted from
+  receipts and argv previews. Lease stores persist only `command_hash` and a
+  sanitized `command_preview`; legacy `command` fields are migrated on read.
+- **Policy gate (pre-exec lint).** `allowed_model_roots` checks the workload
+  path and every model/file path in the argv (`-m`, `--model`, `--lora`,
+  `--mmproj`, `--draft-model`, `--vae`, `--control-net`, ...) using
+  `os.path.realpath()` and rejects `..` and escaping symlinks. `local_only`
+  rejects non-loopback endpoints, remote URLs, `--hf-repo`/`-hf`/`--hf-file`/
+  `--model-url`/`--lora-url`, and remote env vars. `deny_by_default` refuses
+  empty `requires_dtypes` unless `allow_missing_dtypes = true`, disallowed
+  engines, and flags outside `allowed_flags`. Policy is re-evaluated
+  immediately before spawn.
+- **Receipt integrity, not proof.** Receipts are a hash-chained, optionally
+  HMAC-SHA256 signed (key from `SILICON_SCHED_RECEIPT_KEY`, never written)
+  audit log with monotonic `seq`, `key_id` fingerprint, and `fencing_epoch`.
+  Verification reports `authenticated` separately from `ok`;
+  `--require-signature` fails closed on unsigned receipts;
+  `--expected-count`/`--expected-tail-hash` detect tail truncation. Logs use
+  `O_APPEND` under `flock` with `0600` files.
+- **Loopback-only hardened HTTP API.** Default bind `127.0.0.1`, non-loopback
+  refused without `--allow-non-loopback`. 5 s socket timeout, 64 KiB body cap,
+  `Content-Type: application/json` required on POST, concurrency semaphore
+  returning 429, strict `Host` allowlist and `Origin` rejection (DNS-rebinding),
+  masked device identifiers and lease commands on every endpoint, 10 s
+  re-probing topology cache with `probed_at`, structured JSON request logs, and
+  no unauthenticated HMAC verification oracle (`POST /v1/verify-receipt` checks
+  signatures only when `SILICON_SCHED_API_TOKEN` is configured and the request
+  carries the bearer token).
+- **No shell interpolation.** Probe tools and supervised commands are invoked
+  by argument list with `shell=False`; generated commands are `shlex`-quoted.
+- **Lease store hardening.** Lock file opened `O_CLOEXEC` with inode
+  verification; temp files created `0600`; readers take a shared lock; leases
+  record boot id + `/proc/<pid>/stat` start time and use monotonic TTL on the
+  same boot; NFS/FUSE-class filesystems are refused unless
+  `allow_unreliable_fs=True`.
 - **No telemetry.** silicon-sched makes no network calls of its own and
   collects no analytics.
 
-Out of scope:
+Explicit non-goals / out of scope:
 
-- A local user who can write the lease store can forge or delete leases.
-  Protect the state directory with normal filesystem permissions.
-- The HTTP API has no authentication. Do not bind it to a non-loopback
-  interface on an untrusted network; the explicit flag exists for trusted
-  setups only.
-- Denial of service by a local user filling the state directory or holding the
-  lock file indefinitely.
-- GPUs and drivers themselves.
+- **Host compromise or root.** A local user who can write the state directory
+  can forge leases; root can do anything, including forging receipts and
+  reading the signing key from the environment.
+- **Hostile child processes.** There are no cgroups, seccomp filters,
+  namespaces, rlimits, or device controllers. A deliberately hostile child can
+  ignore `CUDA_VISIBLE_DEVICES`, escape process-group cleanup, or open its own
+  network connections. Use `systemd-run --scope`, containers, or a dedicated
+  user for hostile workloads.
+- **Userspace TOCTOU.** Model path checks happen before `exec`; the engine
+  reopens paths itself. There is no `openat2`/fd-passing to external binaries.
+- **Receipt provenance.** Same-host HMAC proves integrity to a holder of the
+  key; it is not execution proof, identity, or non-repudiation. Ed25519
+  off-host signing and external anchoring are roadmap, not shipped.
+- **Denial of service** by a local user holding the lock or filling the state
+  directory.
+- **GPU drivers and hardware.**
 
 ## Hardening recommendations
 
-- Keep the default loopback bind; use an SSH tunnel or a local reverse proxy
-  with authentication if you need remote access.
+- Keep the default loopback bind; use an SSH tunnel or an authenticated local
+  reverse proxy for remote access.
 - Point `--store` (or `SILICON_SCHED_STATE_DIR`) at a directory only your
-  account can write.
-- Run `silicon-sched doctor` periodically (or before maintenance) to catch
-  stale leases and orphan temp files.
+  account can write; run `silicon-sched doctor` periodically.
+- Run untrusted workloads under `systemd-run --scope` or in a container with
+  `DeviceAllow=`/device cgroup restrictions.
+- Store `--expected-count`/`--expected-tail-hash` anchors somewhere the host
+  cannot rewrite if you rely on truncation detection.

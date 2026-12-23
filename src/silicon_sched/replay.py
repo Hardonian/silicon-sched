@@ -11,6 +11,7 @@ from .codegen import generate_command
 from .models import Topology, Workload
 from .policy import Policy, evaluate_policy
 from .receipts import (
+    SUPPORTED_SCHEMA_VERSIONS,
     ReceiptError,
     build_placement_summary,
     compute_receipt_hash,
@@ -67,7 +68,7 @@ def replay_receipt(
     for required in ("schema_version", "topology_masked", "workload", "placement_summary"):
         if required not in receipt:
             raise ReceiptError(f"receipt missing field required for replay: {required}")
-    if receipt.get("schema_version") != "1.0":
+    if receipt.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise ReceiptError(f"unsupported schema_version: {receipt.get('schema_version')!r}")
     expected_hash = receipt.get("receipt_hash")
     computed_hash = compute_receipt_hash(receipt)

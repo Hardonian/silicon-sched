@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "silicon-sched"
-version = "0.4.0"
-description = "Capability-aware, thermal-slope-aware, crash-proof GPU scheduler for mixed multi-GPU + big-RAM AI rigs."
+version = "0.5.0"
+description = "Capability-aware GPU placement planner and lease-managed supervised launcher for single-host mixed multi-GPU + big-RAM AI rigs."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

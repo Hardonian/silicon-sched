@@ -83,9 +83,17 @@ def build_explanation(
     active_leases: Sequence[Lease | Mapping[str, Any]] = (),
     *,
     horizon_min: float = DEFAULT_HORIZON_MIN,
+    cooldown_uuids: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Return a JSON-serializable explanation of a placement decision."""
-    receipt = plan_placement(topology, workload, active_leases, horizon_min=horizon_min)
+    cooldowns = set(cooldown_uuids)
+    receipt = plan_placement(
+        topology,
+        workload,
+        active_leases,
+        horizon_min=horizon_min,
+        cooldown_uuids=tuple(cooldowns),
+    )
     reserved = reserved_by_uuid(active_leases)
     rejection_map = {
         str(entry.get("uuid")): list(entry.get("reasons", []))
@@ -95,10 +103,14 @@ def build_explanation(
     devices: list[dict[str, Any]] = []
     for gpu in sorted(topology.gpus, key=lambda item: item.uuid):
         candidate, hard_reasons = evaluate_device(
-            gpu, workload, reserved.get(gpu.uuid, 0), horizon_min
+            gpu,
+            workload,
+            reserved.get(gpu.uuid, 0),
+            horizon_min,
+            in_cooldown=gpu.uuid in cooldowns,
         )
         capability = capability_for(gpu.compute_cap, gpu.vendor)
-        projected_temp = gpu.temp_c + gpu.temp_slope_c_per_min * horizon_min
+        projected_temp = gpu.temp_c + (gpu.temp_slope_c_per_min or 0.0) * horizon_min
         usable_mib = max(gpu.vram_free_mib - reserved.get(gpu.uuid, 0) - gpu.reserve_mib, 0)
         if gpu.uuid in selected:
             status = "selected"
@@ -126,6 +138,8 @@ def build_explanation(
                 "reserve_mib": gpu.reserve_mib,
                 "temp_c": gpu.temp_c,
                 "temp_limit_c": gpu.temp_limit_c,
+                "temp_slope_c_per_min": gpu.temp_slope_c_per_min,
+                "slope_measured": gpu.temp_slope_c_per_min is not None,
                 "projected_temp_c": round(projected_temp, 1),
                 "thermal_margin_c": round(gpu.temp_limit_c - projected_temp, 1),
                 "rejection_reasons": reasons,
@@ -185,8 +199,11 @@ def format_explanation(data: Mapping[str, Any]) -> str:
         if components:
             comp_text = ", ".join(f"{key}={components[key]}" for key in components)
             lines.append(f"    components: {comp_text}")
+        slope = device.get("temp_slope_c_per_min")
+        slope_text = f"{slope:.2f} C/min" if isinstance(slope, int | float) else "unmeasured"
         lines.append(
-            f"    thermal: {device['temp_c']:.1f} C -> projected {device['projected_temp_c']} C "
+            f"    thermal: {device['temp_c']:.1f} C (slope {slope_text}) -> projected "
+            f"{device['projected_temp_c']} C "
             f"(limit {device['temp_limit_c']:.1f} C, margin {device['thermal_margin_c']} C) | "
             f"usable_vram={device['usable_vram_mib']} MiB reserve={device['reserve_mib']} MiB"
         )

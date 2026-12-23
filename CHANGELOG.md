@@ -2,6 +2,43 @@
 
 All notable changes to this project are documented here.
 
+## [0.5.0] - 2026-12-23
+
+### Security / correctness remediation (all v0.4.0 P0 findings)
+
+- **Runner**: strict child-env allowlist (+ `--env-pass`, signing key never
+  passed); new session + `PR_SET_PDEATHSIG`; process-group termination with
+  PGID-survival verification before lease release; `lease_lost` on failed
+  renewal; vendor visibility env (`CUDA`/`HIP`+`ROCR`/`ZE`) with mixed-vendor
+  refusal; policy re-check immediately before spawn.
+- **Policy**: every model/file path in argv validated against
+  `allowed_model_roots`; `local_only` covers `--hf-repo`/`-hf`/`--hf-file`/
+  `--model-url`/`--lora-url`/`host:port` and remote env vars;
+  `deny_by_default` refuses empty dtypes; `allowed_engines` / `allowed_flags`;
+  `allow_missing_dtypes`.
+- **Leases**: `O_CLOEXEC` lockfile + inode verification, shared reader locks,
+  `0600`-from-creation temp files, unreliable-FS refusal, `boot_id` + PID
+  start-time identity, monotonic TTL, per-device `fencing_epoch`, CLI
+  `lease acquire --pid|--hold`, bounded cooldowns actually read by admission.
+- **Probe/runner physics**: `ProbeOutcome` errors vs no-GPU, hard-timeout
+  watcher thread, fail-closed `telemetry_lost`, optional slope (`null` from
+  single-shot probe), rolling slope trip, Apple 75% unified estimate
+  (`memory_model=unified_estimated`), unknown-GPU warnings, reserve-breach
+  budget + hysteresis.
+- **Receipts**: renamed signed audit log; schema `1.1` with `seq`, `key_id`,
+  `fencing_epoch`; `authenticated` field; `--require-signature`,
+  `--expected-count`, `--expected-tail-hash`; true `O_APPEND` logs; expanded
+  argv scrubbing; leases store `command_hash` + sanitized `command_preview`.
+- **HTTP API**: socket timeout, 64 KiB body cap, JSON content-type, 429
+  semaphore, `Host`/`Origin` validation, masked identifiers/commands,
+  re-probing topology cache, bearer-token-gated HMAC verification, JSON
+  request logs.
+- **Codegen**: device-visibility env prefix in `shell_line`/`environment`,
+  mixed-vendor refusal, port collision warning.
+- **Honesty**: removed "proof-carrying", "crash-proof", "priority scheduler"
+  and unconditional "thermal-slope-aware" claims; rewrote README, SECURITY,
+  ARCHITECTURE, COMPARISON; added 25 adversarial regression tests.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

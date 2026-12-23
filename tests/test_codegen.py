@@ -70,7 +70,10 @@ def test_agent_64k_command_long_prompt_mtp_off(frank: Topology) -> None:
     assert "--flash-attn" not in command.argv
     assert any("PP regression" in warning for warning in command.warnings)
     assert any("FlashAttention requested" in warning for warning in command.warnings)
-    assert shlex.split(command.shell_line) == list(command.argv)
+    assert shlex.split(command.shell_line) == [
+        "CUDA_VISIBLE_DEVICES=GPU-synth-v100-16g",
+        *command.argv,
+    ]
 
 
 def test_agent_64k_emits_flash_attn_on_when_silicon_supports_it() -> None:
@@ -507,7 +510,8 @@ def test_cli_emit_cmd_all_profiles(capsys: pytest.CaptureFixture[str], tmp_path:
         captured = capsys.readouterr()
         assert code == 0, captured.err
         tokens = shlex.split(captured.out.strip())
-        assert tokens[0] == "llama-server"
+        assert tokens[0].startswith("CUDA_VISIBLE_DEVICES=")
+        assert tokens[1] == "llama-server"
         assert expected_flag in tokens
 
 
@@ -583,7 +587,7 @@ def test_cli_plan_with_emit_cmd(capsys: pytest.CaptureFixture[str], tmp_path: Pa
     )
     captured = capsys.readouterr()
     assert code == 0
-    assert "command: llama-server" in captured.out
+    assert "command: CUDA_VISIBLE_DEVICES=GPU-synth-p40-24g llama-server" in captured.out
     assert "models/image-gguf.gguf" in captured.out
 
     code = main(

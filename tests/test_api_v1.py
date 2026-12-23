@@ -15,6 +15,7 @@ import pytest
 
 from conftest import EXAMPLES
 from silicon_sched.api import make_server
+from silicon_sched.canonical import stable_alias
 from silicon_sched.cli import build_parser
 from silicon_sched.lease import LeaseManager
 from silicon_sched.models import Lease, Topology
@@ -72,7 +73,11 @@ def test_healthz(api: tuple[str, LeaseManager, Topology]) -> None:
     base, _manager, _topology = api
     status, payload = _request(f"{base}/healthz")
     assert status == 200
-    assert payload == {"ok": True, "service": "silicon-sched", "version": "0.4.0"}
+    assert payload["ok"] is True
+    assert payload["degraded"] is False
+    assert payload["probe_error"] is None
+    assert payload["service"] == "silicon-sched"
+    assert payload["version"] == "0.5.0"
 
 
 def test_v1_topology_schema(api: tuple[str, LeaseManager, Topology]) -> None:
@@ -81,7 +86,7 @@ def test_v1_topology_schema(api: tuple[str, LeaseManager, Topology]) -> None:
     status, payload = _request(f"{base}/v1/topology")
     assert status == 200
     assert payload["ok"] is True
-    assert payload["version"] == "0.4.0"
+    assert payload["version"] == "0.5.0"
     topology = payload["topology"]
     assert len(topology["gpus"]) == 3
     first = topology["gpus"][0]
@@ -133,7 +138,7 @@ def test_v1_plan_get_preset(api: tuple[str, LeaseManager, Topology]) -> None:
     assert payload["ok"] is True
     assert payload["exit_code"] == 0
     assert payload["mode"] == "single_gpu"
-    assert payload["selected_uuids"] == ["GPU-synth-p40-24g"]
+    assert payload["selected_uuids"] == [stable_alias("GPU-synth-p40-24g")]
 
 
 def test_v1_plan_get_inline_workload_rejected(api: tuple[str, LeaseManager, Topology]) -> None:
@@ -166,7 +171,7 @@ def test_v1_plan_post_ok_and_rejection(api: tuple[str, LeaseManager, Topology]) 
     assert status == 200
     assert payload["ok"] is True
     assert payload["exit_code"] == 0
-    assert payload["selected_uuids"] == ["GPU-synth-p40-24g"]
+    assert payload["selected_uuids"] == [stable_alias("GPU-synth-p40-24g")]
 
     fp8 = json.loads((EXAMPLES / "workloads" / "fp8-llm.json").read_text(encoding="utf-8"))
     status, payload = _request(

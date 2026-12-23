@@ -6,8 +6,11 @@ version = 1
 privacy_tier = "local_only"
 
 # Locked-down environments can set true: then allowed_precisions and
-# allowed_model_roots must be explicitly configured, and privacy_tier must be
-# local_only.
+# allowed_model_roots must be explicitly configured, privacy_tier must be
+# local_only, and workloads must declare requires_dtypes unless
+# allow_missing_dtypes = true. Optionally restrict engines/flags:
+# allowed_engines = ["llama"]
+# allowed_flags = ["-m", "--host", "--port", "--ctx-size", "--n-gpu-layers"]
 deny_by_default = false
 
 max_temp_c = 80.0

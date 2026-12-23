@@ -122,7 +122,9 @@ class GPUDevice:
     reserve_mib: int = 512
     temp_c: float = 40.0
     temp_limit_c: float = 85.0
-    temp_slope_c_per_min: float = 0.0
+    #: ``None`` means "not measured" (single-shot probe); only a supervised run
+    #: or an explicitly authored topology may supply a real slope.
+    temp_slope_c_per_min: float | None = None
     power_w: float = 0.0
     power_limit_w: float = 0.0
     bandwidth_gbs: float = 0.0
@@ -130,6 +132,7 @@ class GPUDevice:
     display_attached: bool = False
     throttle_reasons: str = "0x0"
     vendor: str = "nvidia"
+    memory_model: str = "dedicated"
 
     def __post_init__(self) -> None:
         if not self.uuid.strip():
@@ -151,8 +154,10 @@ class GPUDevice:
             raise ValueError("GPUDevice: reserve_mib must be >= 0")
         if self.temp_limit_c <= 0:
             raise ValueError("GPUDevice: temp_limit_c must be > 0")
-        if self.temp_slope_c_per_min < 0:
+        if self.temp_slope_c_per_min is not None and self.temp_slope_c_per_min < 0:
             raise ValueError("GPUDevice: temp_slope_c_per_min must be >= 0")
+        memory_model = self.memory_model.strip().lower() or "dedicated"
+        object.__setattr__(self, "memory_model", memory_model)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> GPUDevice:
@@ -165,6 +170,8 @@ class GPUDevice:
             compute_cap = str(raw_cc)
         else:
             raise ValueError("field 'compute_cap' must be a string or number")
+        raw_slope = data.get("temp_slope_c_per_min")
+        slope = None if raw_slope is None else _as_float(raw_slope, "temp_slope_c_per_min")
         gpu = cls(
             uuid=_as_str(_req(data, "uuid", name), "uuid"),
             pci_bus_id=_as_str(_req(data, "pci_bus_id", name), "pci_bus_id"),
@@ -175,9 +182,7 @@ class GPUDevice:
             reserve_mib=_as_int(data.get("reserve_mib", 512), "reserve_mib"),
             temp_c=_as_float(data.get("temp_c", 40.0), "temp_c"),
             temp_limit_c=_as_float(data.get("temp_limit_c", 85.0), "temp_limit_c"),
-            temp_slope_c_per_min=_as_float(
-                data.get("temp_slope_c_per_min", 0.0), "temp_slope_c_per_min"
-            ),
+            temp_slope_c_per_min=slope,
             power_w=_as_float(data.get("power_w", 0.0), "power_w"),
             power_limit_w=_as_float(data.get("power_limit_w", 0.0), "power_limit_w"),
             bandwidth_gbs=_as_float(data.get("bandwidth_gbs", 0.0), "bandwidth_gbs"),
@@ -185,6 +190,7 @@ class GPUDevice:
             display_attached=_as_bool(data.get("display_attached", False), "display_attached"),
             throttle_reasons=_as_str(data.get("throttle_reasons", "0x0"), "throttle_reasons"),
             vendor=_as_str(data.get("vendor", "nvidia"), "vendor"),
+            memory_model=_as_str(data.get("memory_model", "dedicated"), "memory_model"),
         )
         return gpu
 
@@ -207,6 +213,7 @@ class GPUDevice:
             "mem_type": self.mem_type,
             "display_attached": self.display_attached,
             "throttle_reasons": self.throttle_reasons,
+            "memory_model": self.memory_model,
         }
 
 
@@ -534,7 +541,12 @@ class Lease:
     pid: int
     started_at: float
     ttl_s: int
-    command: str = ""
+    command_hash: str = ""
+    command_preview: str = ""
+    boot_id: str = ""
+    pid_starttime: int = 0
+    expires_at_mono: float | None = None
+    fencing_epoch: int = 0
 
     def __post_init__(self) -> None:
         if not self.lease_id.strip():
@@ -549,6 +561,10 @@ class Lease:
             raise ValueError("Lease: pid must be > 0")
         if self.ttl_s <= 0:
             raise ValueError("Lease: ttl_s must be > 0")
+        if self.pid_starttime < 0:
+            raise ValueError("Lease: pid_starttime must be >= 0")
+        if self.fencing_epoch < 0:
+            raise ValueError("Lease: fencing_epoch must be >= 0")
 
     @property
     def uuids(self) -> tuple[str, ...]:
@@ -560,13 +576,22 @@ class Lease:
 
     @property
     def expires_at(self) -> float:
+        """Wall-clock display expiry (NTP jumps can move it; not authoritative)."""
         return self.started_at + float(self.ttl_s)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Lease:
         name = "Lease"
-        _reject_unknown(data, name, _names(cls))
-        raw_alloc = _req(data, "uuid_allocations", name)
+        raw = dict(data)
+        legacy_command = raw.pop("command", None)
+        if legacy_command is not None and "command_hash" not in raw:
+            from .canonical import sanitize_command_text, sha256_hex
+
+            command_text = str(legacy_command)
+            raw["command_hash"] = sha256_hex(command_text)
+            raw["command_preview"] = sanitize_command_text(command_text)[:200]
+        _reject_unknown(raw, name, _names(cls))
+        raw_alloc = _req(raw, "uuid_allocations", name)
         if not isinstance(raw_alloc, Mapping):
             raise ValueError("Lease: uuid_allocations must be an object")
         allocations: dict[str, int] = {}
@@ -574,15 +599,21 @@ class Lease:
             allocations[_as_str(key, "uuid_allocations key")] = _as_int(
                 value, "uuid_allocations value"
             )
+        raw_mono = raw.get("expires_at_mono")
         return cls(
-            lease_id=_as_str(_req(data, "lease_id", name), "lease_id"),
-            workload_id=_as_str(_req(data, "workload_id", name), "workload_id"),
-            priority=_as_str(_req(data, "priority", name), "priority"),
+            lease_id=_as_str(_req(raw, "lease_id", name), "lease_id"),
+            workload_id=_as_str(_req(raw, "workload_id", name), "workload_id"),
+            priority=_as_str(_req(raw, "priority", name), "priority"),
             uuid_allocations=allocations,
-            pid=_as_int(_req(data, "pid", name), "pid"),
-            started_at=_as_float(_req(data, "started_at", name), "started_at"),
-            ttl_s=_as_int(_req(data, "ttl_s", name), "ttl_s"),
-            command=_as_str(data.get("command", ""), "command"),
+            pid=_as_int(_req(raw, "pid", name), "pid"),
+            started_at=_as_float(_req(raw, "started_at", name), "started_at"),
+            ttl_s=_as_int(_req(raw, "ttl_s", name), "ttl_s"),
+            command_hash=_as_str(raw.get("command_hash", ""), "command_hash"),
+            command_preview=_as_str(raw.get("command_preview", ""), "command_preview"),
+            boot_id=_as_str(raw.get("boot_id", ""), "boot_id"),
+            pid_starttime=_as_int(raw.get("pid_starttime", 0), "pid_starttime"),
+            expires_at_mono=None if raw_mono is None else _as_float(raw_mono, "expires_at_mono"),
+            fencing_epoch=_as_int(raw.get("fencing_epoch", 0), "fencing_epoch"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -594,7 +625,12 @@ class Lease:
             "pid": self.pid,
             "started_at": self.started_at,
             "ttl_s": self.ttl_s,
-            "command": self.command,
+            "command_hash": self.command_hash,
+            "command_preview": self.command_preview,
+            "boot_id": self.boot_id,
+            "pid_starttime": self.pid_starttime,
+            "expires_at_mono": self.expires_at_mono,
+            "fencing_epoch": self.fencing_epoch,
         }
 
 

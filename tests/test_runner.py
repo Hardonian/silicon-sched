@@ -12,7 +12,7 @@ import pytest
 from conftest import make_gpu, make_topology, make_workload
 from silicon_sched.lease import LeaseManager
 from silicon_sched.models import GPUDevice, Topology, Workload
-from silicon_sched.probe import ProbeError
+from silicon_sched.probe import ProbeError, ProbeOutcome
 from silicon_sched.runner import default_telemetry, run_supervised
 
 SINGLE: Topology = make_topology([make_gpu("GPU-run-a", vram_total_mib=12288, vram_free_mib=11000)])
@@ -142,23 +142,26 @@ def test_run_supervised_spawn_error_releases_lease(tmp_path: Path) -> None:
     assert manager.status()["active_count"] == 0
 
 
-def test_run_supervised_survives_telemetry_exceptions(tmp_path: Path) -> None:
+def test_run_supervised_fails_closed_on_persistent_telemetry_failure(tmp_path: Path) -> None:
     manager = _manager(tmp_path)
 
     def broken() -> list[GPUDevice]:
         raise RuntimeError("probe exploded")
 
     result = run_supervised(
-        [sys.executable, "-c", "import time; time.sleep(0.15)"],
+        [sys.executable, "-c", "import time; time.sleep(30)"],
         WORKLOAD,
         SINGLE,
         manager,
         telemetry_fn=broken,
         poll_interval_s=0.01,
+        grace_s=1.0,
     )
-    assert result.exit_code == 0
-    assert result.stop_reason == "exited"
+    assert result.stop_reason == "telemetry_lost"
+    assert result.exit_code == 143
     assert result.released is True
+    assert any("telemetry failure" in warning for warning in result.warnings)
+    assert manager.status()["active_count"] == 0
 
 
 def test_run_supervised_ignores_foreign_uuids_in_telemetry(tmp_path: Path) -> None:
@@ -234,13 +237,17 @@ def test_run_supervised_renews_long_lease(tmp_path: Path) -> None:
 
 
 def test_default_telemetry_handles_probe_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    def broken() -> Topology:
-        raise ProbeError("no nvidia-smi")
+    def broken() -> ProbeOutcome:
+        return ProbeOutcome(topology=None, errors=("nvidia probe failed: nvidia-smi missing",))
 
-    monkeypatch.setattr("silicon_sched.runner.probe_live", broken)
-    assert default_telemetry() == ()
+    monkeypatch.setattr("silicon_sched.runner.probe_live_outcome", broken)
+    with pytest.raises(ProbeError, match="nvidia-smi missing"):
+        default_telemetry()
 
 
 def test_default_telemetry_returns_gpus(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("silicon_sched.runner.probe_live", lambda: SINGLE)
+    monkeypatch.setattr(
+        "silicon_sched.runner.probe_live_outcome",
+        lambda: ProbeOutcome(topology=SINGLE),
+    )
     assert list(default_telemetry()) == list(SINGLE.gpus)

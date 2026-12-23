@@ -11,6 +11,7 @@ requires a new table entry and a test.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .models import GPUDevice, Workload, normalize_arch, normalize_compute_cap
@@ -398,6 +399,7 @@ class GPUReference:
     mem_type: str
     bandwidth_gbs: float
     temp_limit_c: float
+    known: bool = True
 
 
 #: Public datasheet figures (approximate) used to enrich live NVIDIA probes and
@@ -424,9 +426,73 @@ def reference_gpu_spec(name: str) -> GPUReference:
     for needles, ref in _REFERENCE_ROWS:
         if any(needle in lowered for needle in needles):
             return ref
-    return GPUReference("unknown", 0.0, DEFAULT_TEMP_LIMIT_C)
+    return GPUReference("unknown", 0.0, DEFAULT_TEMP_LIMIT_C, known=False)
 
 
 def tier_bandwidth_gbs(tier: str) -> float:
     """Proxy bandwidth for a coarse tier (documented, not a measurement)."""
     return BANDWIDTH_TIER_GBS.get(tier, 0.0)
+
+
+def capability_warnings_for_gpus(gpus: Sequence[GPUDevice]) -> list[str]:
+    """Explicit warnings for GPUs whose specs are unknown or estimated."""
+    warnings: list[str] = []
+    for gpu in gpus:
+        if gpu.vendor == "nvidia" and not reference_gpu_spec(gpu.name).known:
+            warnings.append(
+                f"unknown_capability: no reference spec for {gpu.name!r}; "
+                "bandwidth and temperature-limit scoring use conservative defaults"
+            )
+        if gpu.memory_model == "unified_estimated":
+            warnings.append(
+                f"{gpu.name}: unified memory is a conservative 75% headroom estimate "
+                "(memory_model=unified_estimated), not observed free memory"
+            )
+    return warnings
+
+
+#: Environment variables each vendor's runtime reads to restrict visible devices.
+VENDOR_VISIBILITY_ENV: dict[str, tuple[str, ...]] = {
+    "nvidia": ("CUDA_VISIBLE_DEVICES",),
+    "amd": ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"),
+    "intel": ("ZE_AFFINITY_MASK",),
+    "apple": (),
+}
+
+
+def build_visibility_env(
+    gpus: Sequence[GPUDevice], *, allow_mixed_vendor: bool = False
+) -> tuple[dict[str, str], list[str]]:
+    """Build vendor device-visibility environment for the selected GPUs (in order).
+
+    Returns ``(env, warnings)``. Raises ``ValueError`` for a mixed-vendor
+    selection unless explicitly allowed: a single GPU can be masked by its
+    vendor's env var, but a heterogeneous placement cannot be expressed by one
+    generic mask and would silently expose unrelated devices.
+    """
+    if not gpus:
+        raise ValueError("no GPUs selected for device visibility")
+    vendors = sorted({gpu.vendor for gpu in gpus})
+    if len(vendors) > 1 and not allow_mixed_vendor:
+        raise ValueError(
+            "mixed-vendor placement refused (no single device-masking env var exists for "
+            f"vendors {', '.join(vendors)}); place on one vendor or pass allow_mixed_vendor=True"
+        )
+    env: dict[str, str] = {}
+    warnings: list[str] = []
+    for vendor in vendors:
+        group = [gpu for gpu in gpus if gpu.vendor == vendor]
+        ids = ",".join(gpu.uuid for gpu in group)
+        if vendor == "nvidia":
+            env["CUDA_VISIBLE_DEVICES"] = ids
+        elif vendor == "amd":
+            env["HIP_VISIBLE_DEVICES"] = ids
+            env["ROCR_VISIBLE_DEVICES"] = ids
+        elif vendor == "intel":
+            env["ZE_AFFINITY_MASK"] = ids
+        else:
+            warnings.append(
+                f"no OS-level device-masking env var for vendor {vendor!r}; "
+                "device selection is advisory only on this platform"
+            )
+    return env, warnings

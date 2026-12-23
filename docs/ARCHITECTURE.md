@@ -1,360 +1,209 @@
 # Architecture
 
-**silicon-sched** is a capability-aware, thermal-slope-aware, crash-proof GPU
-placement scheduler for mixed multi-GPU + big-RAM AI rigs (for example: a Tesla
-V100 + Tesla P40 + RTX 3060 sharing one PCIe root complex, plus 256 GB of host
-RAM).
+**silicon-sched** is a capability-aware GPU placement planner and lease-managed
+supervised launcher for a single host with a mixed multi-GPU + big-RAM rig
+(for example: a Tesla V100 + Tesla P40 + RTX 3060 sharing one PCIe root
+complex, plus 256 GB of host RAM). It is userspace coordination for a
+cooperative local user, not a sandbox, queue daemon, or multi-host scheduler.
 
 It answers one question deterministically:
 
-> Given the GPUs actually present right now (capabilities, free VRAM,
-> temperature, thermal slope, P2P topology), the active leases, and a workload
-> description, **which GPU(s) should this workload run on — or why must it not
-> run anywhere?**
+> Given the GPUs present right now (capabilities, free VRAM, temperature,
+> optional thermal slope, P2P topology), the active leases/cooldowns, and a
+> workload description, **which GPU(s) should this workload run on — or why
+> must it not run anywhere?**
 
 ## Pipeline
 
 ```
-Workload ──► Capability Filter ──► Physics Solver ──► Flock Lease Manager ──► Supervised Runner
-              (hard guards)        (weights, no ML)     (atomic JSON store)     (telemetry poll,
-                                                                                SIGTERM→SIGKILL)
+Workload ──► Capability Filter ──► Placement Solver ──► Lease Manager ──► Supervised Runner
+              (hard guards)        (weights, no ML)     (flock + atomic     (allowlisted env, new session,
+                                                          JSON, identity,     killpg, fail-closed telemetry,
+                                                          monotonic TTL)      slope trip, lease loss)
+                                          │
+                                          ├──► emit-cmd ──► llama-server / llama-cli / sd-cli
+                                          ├──► explain  ──► per-device scores + VRAM budget
+                                          └──► serve    ──► hardened loopback /v1/* API
 ```
 
 | Module | Responsibility |
 | --- | --- |
-| `models.py` | Typed, JSON-serializable data models (`GPUDevice`, `HostCPU`, `Topology`, `Workload`, `PlacementReceipt`, `Lease`, `AdmissionDenied`). |
-| `capabilities.py` | Exact NVIDIA compute-capability matrix (dtype + feature guards) and a reference hardware table for probe enrichment. |
-| `mini_yaml.py` | Dependency-free, safe YAML-subset parser (used only when PyYAML is not available and the input is not JSON). |
-| `probe.py` | Read-only hardware probe: `nvidia-smi` CSV query, `/proc/meminfo`, `lscpu`, conservative P2P detection, topology loader. |
-| `scheduler.py` | Pure, deterministic placement solver: hard eligibility filters, transparent weighted scoring, single-GPU / multi-GPU split / RAM-offload fallback, per-GPU rejection reasons, plain-English advice. |
-| `lease.py` | Crash-proof priority lease manager: single JSON store guarded by `fcntl.flock`, temp-file + `fsync` + `os.replace`, dead-PID and TTL reaping, lifecycle markers. |
-| `runner.py` | Supervised process runner: lease acquisition, `CUDA_VISIBLE_DEVICES` injection, injectable telemetry polling, thermal/reserve trip termination, guaranteed release in `finally`. |
-| `api.py` | Loopback-only stdlib `http.server` API: `GET /health`, `GET /status`, `POST /plan`. No endpoint executes commands. |
-| `cli.py` | `silicon-sched` argparse CLI with stable exit codes. |
+| `models.py` | Typed JSON models (`GPUDevice` with optional slope and `memory_model`, `HostCPU`, `Topology`, `Workload`, `PlacementReceipt`, `Lease` with identity/fencing/monotonic expiry, `AdmissionDenied`). |
+| `capabilities.py` | NVIDIA compute-capability matrix (dtype/feature guards), conservative AMD/Intel/Apple baseline tables, reference-spec table with `known` flag, vendor visibility env helper (`build_visibility_env`). |
+| `mini_yaml.py` | Dependency-free YAML-subset parser for `.yml` topologies/workloads. |
+| `probe.py` | Read-only probes under a hard join deadline (`ProbeOutcome` separates "no GPU" from "probe failed" and carries warnings); conservative P2P (`no_p2p` unless declared); Apple unified memory estimated at 75% (`memory_model=unified_estimated`). |
+| `scheduler.py` | Pure deterministic placement: hard filters (capability, cooldown, VRAM, instant/projected ceiling), weighted scoring, single / multi-GPU split / RAM-offload fallback, exact per-GPU reasons. |
+| `lease.py` | File-backed lease store: `flock` with inode verification, shared reader locks, atomic `0600` writes, boot-id + PID start-time identity, monotonic TTL, fencing epochs, bounded cooldown markers that admission actually reads. |
+| `runner.py` | Supervised process runner: lease, allowlisted env, device-visibility vars, new session + PDEATHSIG, process-group kill with PGID verification, fail-closed telemetry, slope trip, lease-loss handling. |
+| `receipts.py` | Tamper-evident signed audit log: schema 1.1, hash chain, `seq`, `key_id`, `fencing_epoch`, HMAC-SHA256, `O_APPEND` log, verification with `authenticated`, truncation anchors. |
+| `policy.py` | Deterministic TOML policy gate (pre-exec lint): `local_only` (argv + repo flags + env), `allowed_model_roots` for every model path in argv, precision/thermal/offload rules, `deny_by_default` + `allowed_engines` + `allowed_flags`. |
+| `api.py` | Hardened loopback-only `http.server`: timeouts, body limit, content-type, concurrency semaphore, `Host`/`Origin` validation, masking, re-probing topology cache, JSON request logs. |
+| `cli.py` | argparse CLI with stable exit codes and policy re-check immediately before spawn. |
 
 ## Core invariants
 
-These are the rules that must never be bent. Every one has a dedicated test.
+### 1. Failed-Admission Cooldown Invariant
 
-### 1. Failed-Admission Cooldown Invariant (critical)
+**A failed admission — VRAM-short, thermal-ceiling, capability, cooldown,
+contention, lock timeout — never creates, touches, extends, or truncates the
+cooldown file.**
 
-**A failed admission — for any reason, including VRAM-short, thermal-ceiling,
-capability mismatch, or contention — MUST NEVER create, touch, extend, or
-truncate any co-tenant cooldown file.**
-
-- `LeaseManager.acquire()` reads and writes **only** the lease store (and its
-  audit log, if configured). When placement fails it returns a structured
-  `AdmissionDenied` receipt and nothing else.
-- Lifecycle markers (the cooldown file, `cooldown.json` next to the store) are
-  written **only** by an explicit healthy release/stop hook
-  (`LeaseManager.release()`).
-- Rationale: cooldown files exist to make *co-tenants* back off after a clean
-  lifecycle event. Letting a failed admission touch them turns a transient
-  "no room right now" into an escalating cooldown war, and lets a rejected
-  caller extend a cooldown it does not own.
+- `acquire()` *reads* cooldown markers (read-only) and passes active cooled-down
+  UUIDs to `plan_placement`; when placement fails it returns `AdmissionDenied`
+  and writes nothing except the optional audit log.
+- Cooldown markers are written only by an explicit `release()`. Unhealthy
+  releases with reasons in `{thermal_trip, reserve_breach, telemetry_lost,
+  lease_lost, process_tree_survived}` set `cooldown_until = now + 120 s` for the
+  released devices; healthy releases store `cooldown_until: null`.
+- Retention is bounded to the last 200 markers. `acquire` rejects devices whose
+  `cooldown_until` is in the future with an explicit reason.
 - Tested by `tests/test_lease.py::test_failed_admission_never_touches_cooldown`
-  (file absent stays absent; pre-existing file keeps identical bytes and mtime).
+  and `tests/test_redteam_regressions.py::test_cooldown_blocks_admission_and_failed_admission_is_side_effect_free`.
 
 ### 2. Hard capability guards, fail closed
 
-- A workload's `requires_dtypes` and `requires_flash_attn` are checked against
-  an explicit compute-capability table before any scoring happens.
-- An unsupported dtype is **never** silently accepted (FP8 on Pascal/Volta/
-  Ampere is rejected with a reason; BF16 on Pascal/Volta is rejected; Flash
-  Attention below `sm_80` is rejected).
-- An unknown compute capability is rejected (`unknown compute capability ...
-  refusing to assume dtype support`). New architectures require an explicit
-  table entry.
+- `requires_dtypes` and `requires_flash_attn` are checked before scoring.
+  FP8 requires Ada `sm_89`+ (or AMD CDNA3/RDNA4 baseline); BF16 requires Ampere
+  `sm_80`+ (or AMD/Intel/Apple baselines); FlashAttention below `sm_80` is
+  refused; unknown compute capability/architecture is rejected, never assumed.
+- Unknown NVIDIA *names* (reference table miss) are warned via
+  `capability_warnings_for_gpus` / `ProbeOutcome.warnings` and scored with
+  conservative defaults; AMD/Intel/Apple tables are unverified baselines.
 
 ### 3. Deterministic, transparent placement
 
-- `plan_placement(topology, workload, active_leases)` is a pure function: same
-  inputs produce byte-identical `PlacementReceipt` output, independent of GPU
-  ordering in the topology (tie-break is score descending, then UUID ascending).
-- Every score is a documented weighted sum with named components
-  (`bandwidth`, `capacity`, `tensor`, `display`, `thermal_headroom`,
-  `thermal_slope`, `mem_class`, option-level `p2p_penalty`). No ML, no hidden
-  state.
-- Every GPU that is not selected appears in `rejected_candidates` with exact
-  machine-generated reasons.
-- Hard filters run first: capability/feature compatibility, usable VRAM
-  (`vram_free - active_lease_reserve - reserve_mib`), thermal ceiling
-  (`temp_c >= max_temp_c`, or projected
-  `temp_c + temp_slope_c_per_min * horizon_min >= temp_limit_c`).
-- Mode preference: single GPU whenever any eligible GPU fits; otherwise a
-  multi-GPU split (with P2P penalties: `nvlink` 0, `pcie` moderate, `no_p2p`
-  strong) or a GPU + RAM offload fallback, whichever scores higher. Offload
-  notes include a clear warning when the host lacks AVX-512.
+- `plan_placement(topology, workload, active_leases, *, horizon_min=...,
+  cooldown_uuids=...)` is pure; identical inputs produce identical receipts
+  regardless of GPU order (tie-break: score desc, UUID asc).
+- Hard filters: compatibility, cooldown, usable VRAM
+  (`vram_free - active_lease_reserve - reserve_mib`), `temp_c >= max_temp_c`,
+  projected `temp_c + slope × horizon >= temp_limit_c` (unknown slope counts as
+  0 only for projection and is never claimed as measured).
+- Mode preference: single GPU if any fits; otherwise multi-GPU split (P2P
+  penalties `nvlink` 0 / `pcie` 15 / `no_p2p` 40) or GPU+RAM offload, whichever
+  scores higher. Priority is recorded for audit only; there is no queue,
+  wait list, or preemption.
 
-### 4. Single-writer lease store
+### 4. Lease store correctness
 
-- One JSON file (default `~/.local/state/silicon-sched/leases.json`) is the
-  source of truth. All read-modify-write cycles happen under an exclusive
-  `fcntl.flock` on a sibling `.lock` file.
-- Writes are atomic: serialise to a temp file in the same directory, `fsync`
-  the file, `os.replace()` over the store, best-effort `fsync` of the
-  directory.
-- A lease is exclusive per GPU: on acquisition the selected GPUs are reserved
-  for their full usable VRAM, so a second caller sees zero usable VRAM there
-  and cannot double-allocate the same device. Proven by a multi-process and a
-  multi-thread concurrency stress test.
+- One JSON file (default `~/.local/state/silicon-sched/leases.json`), version 2
+  (`leases`, `fencing_epochs`), guarded by `fcntl.flock` on a sibling `.lock`
+  file opened `O_CLOEXEC`. After locking, the inode of the open fd is compared
+  with the path; a vanished or replaced lock file is retried, never silently
+  accepted.
+- Writes: `0600` temp file created with `O_CREAT|O_EXCL`, `fsync`,
+  `os.replace`, directory `fsync`. Readers (`status`, `active_leases`,
+  `active_cooldown_uuids`, `cooldown_until`) take a shared lock.
+- Unreliable filesystems (NFS/FUSE class, detected from
+  `/proc/self/mountinfo` longest-prefix match) are refused unless
+  `allow_unreliable_fs=True`.
+- A lease is exclusive per GPU: acquisition reserves the full usable VRAM and
+  increments that device's `fencing_epoch`; the lease carries the max epoch
+  across its devices and receipts record it.
+- Identity: `pid`, `boot_id`, and `/proc/<pid>/stat` start time; TTL stores
+  `expires_at_mono` (monotonic, same-boot) plus wall `started_at`/`ttl_s` for
+  display. Stale reasons: `dead_pid`, `pid_reused`, `boot_mismatch`,
+  `ttl_expired` (legacy leases without identity fall back to wall-clock TTL).
+- CLI `lease acquire` requires `--pid <owner>` or `--hold` (blocks, then
+  releases on SIGINT/SIGTERM); a short-lived CLI process is never recorded
+  silently as the owner.
 
-### 5. Crash-proof reaping
+### 5. Supervised runner
 
-- Leases record the owning PID, `started_at`, and `ttl_s`.
-- Dead PIDs (`os.kill(pid, 0)` → `ProcessLookupError`) and expired TTLs
-  (`now > started_at + ttl_s`) are reaped automatically on every mutating
-  operation and on explicit `reap`.
-- The runner heartbeats (`renew`) long-running leases so a live job never
-  expires mid-run.
-- `doctor` reports stale/dead leases, corrupt stores, held locks, orphan temp
-  files, and can fix them (`--fix` quarantines corrupt stores, reaps stale
-  leases, removes orphan temp files). `doctor` never touches the cooldown file.
+- Child environment: allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`,
+  `TERM`, `USER`, `LOGNAME`) + explicit `--env-pass` + device-visibility vars.
+  `SILICON_SCHED_RECEIPT_KEY` is never passed, even via `--env-pass`.
+- `start_new_session=True`, `PR_SET_PDEATHSIG` on Linux; termination signals
+  the process group (`SIGTERM` → grace → `SIGKILL`) and verifies the PGID has
+  no survivors before releasing the lease. A surviving group keeps the lease
+  and yields `process_tree_survived` (`released=False`).
+- Failure handling: `telemetry_lost` after 3 consecutive telemetry failures;
+  `lease_lost` when `renew()` returns False; `thermal_trip` at the instant
+  ceiling; `thermal_slope` when a rolling 60 s least-squares slope projects to
+  the ceiling within 2 minutes; `reserve_breach` when whole-GPU used memory
+  exceeds `allocated + reserve + 1 GiB` hysteresis; `timeout` via monotonic
+  `max_seconds`; `policy_denied` / `mixed_vendor_refused` before spawn.
+- `--dry-run` plans without acquiring a lease or spawning.
 
-### 6. Supervised runner guarantees
+### 6. Device visibility and multi-vendor
 
-- `run_supervised()` acquires a lease, sets `CUDA_VISIBLE_DEVICES` to the
-  selected GPU UUIDs **in receipt order**, polls telemetry through an
-  injectable callback (mockable in tests; telemetry failures never crash the
-  runner), and terminates the child on thermal trip or reserve breach using
-  `SIGTERM` → grace period → `SIGKILL`.
-- The lease is released in a `finally` block — always, including spawn errors
-  and interrupted runs.
-- `--dry-run` plans without acquiring a lease and without spawning anything.
+- `build_visibility_env` maps selected GPUs (in receipt order) to
+  `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`+`ROCR_VISIBLE_DEVICES`, or
+  `ZE_AFFINITY_MASK`. Mixed-vendor placements raise unless
+  `allow_mixed_vendor=True`; Apple has no env mask and returns a warning.
+- `emit-cmd` includes the env prefix in `shell_line` and exposes
+  `environment` in JSON.
 
-### 7. Loopback-only HTTP API, zero command execution
+### 7. Probe reliability
 
-- The API binds `127.0.0.1` by default; any non-loopback host is refused unless
-  the caller passes an explicit `allow_non_loopback=True` /
-  `--allow-non-loopback` flag.
-- `POST /plan` accepts a workload JSON document and returns a
-  `PlacementReceipt`. Unknown fields (including anything like `command`) are
-  rejected with `400`. There is no code path from HTTP input to process spawn.
+- `probe_live_outcome()` skips tools that are not installed, reports errors
+  for tools that are present but fail/time out, and returns `topology=None`
+  with errors when nothing is detected. `probe_live()` keeps the legacy
+  raise-only-when-nothing-detected contract.
+- `_run_with_hard_timeout` runs each tool in a daemon thread and joins with a
+  hard deadline (timeout + 0.5 s), so a D-state child cannot wedge the caller.
+- Single-shot probes leave `temp_slope_c_per_min` as `null`; supervised runs
+  measure it.
 
-### 8. Read-only probe
+### 8. Hardened HTTP API
 
-- `probe_live()` runs `nvidia-smi` with an argument list (`shell=False`), a
-  strict 5-second timeout, and no side effects. Missing `nvidia-smi` raises a
-  clean `ProbeError`, never a traceback.
-- P2P detection is conservative: every pair defaults to `no_p2p` unless a
-  topology file explicitly declares otherwise. P2P is never assumed.
+- Loopback bind by default; `Host` allowlist (`127.0.0.1`, `localhost`, `::1`)
+  and cross-origin `Origin` rejection; 5 s socket timeout; 64 KiB body cap;
+  `application/json` required for POST; 32-request semaphore (429).
+- All endpoints mask identifiers: topology through `masked_topology_record`,
+  leases through alias-mapped `uuid_allocations` and masked `fencing_epochs`
+  with `command_preview` removed, plan payloads with aliased `selected_uuids`
+  and device UUIDs.
+- Topology is re-probed on a short TTL cache (`topology_ttl_s`, default 10 s)
+  with `probed_at`; `/healthz` reports `ok=false`/`degraded=true` and
+  `probe_error` if the last probe failed.
+- `POST /v1/verify-receipt` verifies structure/hash/chain only unless
+  `SILICON_SCHED_API_TOKEN` is configured and a matching bearer token is sent;
+  then HMAC verification uses `SILICON_SCHED_RECEIPT_KEY`.
+- Requests are logged as single-line JSON to stderr (method, path, status,
+  duration); clients never receive exception text or traces.
 
-## Lease lifecycle
+### 9. Policy gate
 
-```
-                 acquire (flock)
-   caller ────────────────────────► LeaseManager
-            │                            │
-            │◄── AdmissionDenied ────────┤  (no cooldown write, ever)
-            │◄── Lease ──────────────────┤  (atomic store write)
-            ▼
-   runner (telemetry loop, heartbeat renew)
-            │
-            ▼  finally: release(reason=...)
-   LeaseManager ──► store write (lease removed)
-                └─► cooldown.json lifecycle marker (explicit release only)
-```
+- Pure `evaluate_policy(policy, topology, workload, receipt, *, engine,
+  model_path, endpoint_host, argv, base_dir, env)`.
+- `local_only`: non-loopback endpoint host, remote model URL, argv host flags,
+  URL schemes, `--hf-repo`/`-hf`/`--hf-file`/`--model-url`/`--lora-url`, bare
+  non-loopback `host:port`, and remote env vars (`HF_ENDPOINT`,
+  `HTTP(S)_PROXY`, `ALL_PROXY`, `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, ...).
+- `allowed_model_roots`: `os.path.realpath()` prefix check for the workload
+  path and every `-m`/`--model`/`--lora`/`--mmproj`/`--draft-model`/`--vae`/
+  `--control-net` value in argv; rejects `..`, NUL, URLs. Evaluation-time only:
+  the engine reopens paths itself (residual TOCTOU).
+- `deny_by_default`: refuses missing/empty `requires_dtypes` unless
+  `allow_missing_dtypes=true`, plus the config-completeness checks.
+- `allowed_engines` / `allowed_flags` are enforced whenever configured.
+- CLI evaluates policy at plan time and again in a `pre_spawn` callback
+  immediately before `Popen`.
+
+### 10. Audit receipts and logs
+
+- Schema `1.1`: `seq`, `fencing_epoch`, `key_id`, hash chain
+  (`prev_receipt_hash`), masked topology, scrubbed argv, placement summary,
+  policy decision, lease pre/post hashes, `receipt_hash` (SHA-256 of canonical
+  JSON excluding `receipt_hash`/`signature`). `sign_receipt` sets `key_id`,
+  recomputes the hash, then attaches HMAC-SHA256.
+- `ReceiptLog.append` validates hash/chain/seq of the existing log under
+  `flock`, assigns the next `seq`, and appends with `O_APPEND` + `fsync`
+  (`0600` on creation). Single files use atomic replace.
+- `verify_receipts` accepts 1.0 and 1.1, validates hash/chain/seq, optional
+  HMAC, `require_signature`, `expected_count`, and `expected_tail_hash`;
+  `VerifyResult` distinguishes `ok` from `authenticated`.
+- Receipts are self-attested. Same-host HMAC is not proof against root or a
+  compromised host; Ed25519 off-host signing is roadmap.
 
 ## Exit codes (CLI)
 
 | Code | Meaning |
 | --- | --- |
-| `0` | OK (placement accepted, command exited 0, store healthy). |
-| `2` | Admission denied or workload incompatible (plan rejected, lease denied, child exit 2). |
-| `1` | Error (bad input, missing `nvidia-smi`, corrupt store, doctor found issues, spawn failure). |
-
-## Threat model (short)
-
-- The scheduler is a local, single-host coordination tool. It is not a security
-  boundary between mutually hostile users: lease store files are created with
-  owner-only permissions where the OS allows, and the API is loopback-only by
-  default, but any local user who can write the store can tamper with it.
-- The HTTP API accepts no shell strings, no file paths, and no commands.
-- The probe executes only `nvidia-smi`, `rocm-smi`, `xpu-smi`, `sysctl`,
-`system_profiler`, and `lscpu` by absolute argument list.
-
-## v0.2 extensions
-
-### Multi-vendor capability guard
-
-- `capabilities.py` holds per-vendor baseline tables (`nvidia`, `amd`, `intel`,
-  `apple`). `capability_for(arch, vendor)` resolves NVIDIA compute
-  capabilities (`"8.6"`, `"sm_86"`, `"10.0"`) and non-NVIDIA architecture tags
-  or product names (`cdna3`, `gfx1100`, `RX 7900 XTX`, `battlemage`,
-  `Apple M2 Pro`). Unknown vendor/architecture returns `None`, which
-  `check_compatibility` turns into a hard rejection.
-- Vendor probes in `probe.py` are optional and graceful: each returns `[]`
-  when its tool is missing, times out, or fails. `probe_live()` aggregates all
-  vendors and raises only when none report a GPU.
-- Apple Silicon devices are marked `unified_memory=True`; the solver refuses
-  to recommend host-RAM offload for them because VRAM and RAM are the same
-  physical pool.
-
-### Command generation (`codegen.py`)
-
-- `generate_command(receipt, workload, topology)` is pure and re-validates
-  compatibility for every selected GPU. A rejected receipt, unsupported dtype,
-  unsupported FlashAttention, or offload without `allow_cpu_offload` returns a
-  refusal (`ok=False`, non-zero CLI exit) — no best-effort command is ever
-  emitted.
-- Output argv: `llama-server|llama-cli`, model path, loopback host/port (server
-  only), `--ctx-size`, `--n-gpu-layers 999`, split mode + headroom-weighted
-  tensor split for multi-GPU, MoE/CPU offload flags, KV cache types,
-  `--flash-attn` only when required and supported, `--spec-type draft-mtp` only
-  for short-prompt profiles, and `--cache-ram` only when host RAM allows after
-  KV cache and offload reserves.
-- Warnings are explicit: long-prompt MTP/PP regression, no-P2P layer split,
-  no-AVX-512 CPU offload, tight-RAM cache-ram omission, unified memory.
-
-### Config & profiles
-
-- `profiles.py` defines validated built-in presets. `config.py` parses TOML
-  with `tomllib` into immutable dataclasses with strict key/type validation;
-  `apply_config(topology, config)` is a pure transform returning a new
-  topology with device reserves raised, thermal limits lowered, and excluded
-  devices removed (including their P2P pairs).
-
-### Telemetry & calibration
-
-- `telemetry.py` records opt-in JSONL with hashed `dev-<hash>` aliases and
-  device classes; never raw identifiers. `summarize_telemetry` computes
-  deterministic nearest-rank p50/p95/max, temperature drift, reserve
-  suggestions, and reports `config_edited=false` / `cooldown_touched=false`.
-- The runner tracks peak VRAM, peak temperature, and thermal slope from the
-  same injected telemetry callback used for trips; telemetry failures never
-  fail a run.
-
-### CLI exit-code contract
-
-| Code | Meaning |
-| --- | --- |
 | `0` | OK |
-| `1` | Other error (doctor issues, unexpected runtime error) |
-| `2` | Admission rejected / hard-guard refusal |
+| `2` | Admission rejected, hard-guard refusal, policy denial, or tampered receipt |
 | `3` | Lease store busy (lock timeout) or supervised run timeout |
-| `4` | Config / input error |
-
-Handled errors with `--json` emit `{"ok": false, "exit_code": n, "error": ...}`
-on stderr. `LeaseManager.acquire(..., wait_timeout_s=...)` raises
-`LeaseBusyError` when the store lock cannot be taken in time (exit 3); failed
-admission still never touches the cooldown file.
-
-## v0.3 extensions
-
-### Command generation (`codegen.py`)
-
-- `CommandPlan` gains `engine` (`"llama"` or `"sdcli"`). `engine="sdcli"`
-  emits `sd-cli -m <model> --width W --height H --steps N --cfg-scale C -o O`
-  for `kind="image"` workloads only; non-image workloads, GPU+RAM offload
-  placements, and FP8/BF16 requests on silicon lacking them are refused with
-  explicit reasons. Pascal/Volta selections carry an avoid-fp8/bf16 warning.
-- FlashAttention: `requires_flash_attn=True` emits `--flash-attn on`;
-  `prefer_flash_attn=True` (used by `agent-64k`) emits `--flash-attn on` only
-  when every selected GPU has a verified FlashAttention baseline, otherwise
-  omits it with a warning. `agent-64k` defaults to q8_0 KV cache.
-
-### Explainability (`explain.py`)
-
-- `build_explanation(topology, workload, active_leases, horizon_min=...)` calls
-  `plan_placement` for the receipt and `scheduler.evaluate_device(...)` for
-  each GPU so scores/reasons match the solver exactly. Output includes per-GPU
-  status/eligibility/score/components/bandwidth tier/thermal projection/
-  rejection reasons, P2P penalty, VRAM budget and advice.
-- `compute_vram_budget` = weights + KV cache + compute buffer + reserve;
-  heuristic (5% compute buffer, 20% KV cache for LLM/MoE, 0 for image) unless
-  `workload.compute_buffer_mib` / `kv_cache_vram_mib` are set.
-
-### Simulation (`simulate.py`)
-
-- `run_simulation()` builds synthetic topology fixtures, writes an ephemeral
-  lease store in a temporary directory with a deterministic clock and lease id
-  factory, and steps: image warmup (healthy release), long agent-64k (heats
-  V100), thermal-backoff agent-64k (V100 rejected by ceiling; reroutes to
-  P40), image hold (heats P40), contention agent-64k rejection, FP8 hard-guard
-  rejection, MoE GPU+RAM offload on the remaining GPU, cleanup releases.
-  Every rejected step snapshots cooldown bytes/mtime_ns/inode before/after
-  and asserts equality. Output is byte-for-byte deterministic across runs and
-  never includes the ephemeral store path.
-
-### HTTP v1 endpoints (`api.py`)
-
-- `GET /healthz`, `/v1/topology`, `/v1/leases`, `/v1/plan`.
-- `POST /v1/plan`. Plan responses include receipt fields plus `exit_code`
-  (0 admitted, 2 rejected); malformed input → HTTP 400 with `exit_code: 4`;
-  store errors → 500 `exit_code: 1`; unknown routes → 404 `exit_code: 4`.
-- GET `/v1/plan` accepts exactly one of `?preset=<built-in name>` or
-  `?workload=<JSON>`; unknown/repeated parameters are rejected. All endpoints
-  are read-only and loopback-only unless `--allow-non-loopback`.
-
-### Packaging & release
-
-- `scripts/verify_package.sh` builds wheel + sdist, writes `SHA256SUMS.txt`,
-  installs the wheel to a fresh temp venv, and smoke-tests `--help`,
-  `--version`, `demo`.
-- `.github/workflows/release.yml` triggers on `v*` tags, verifies tag ==
-  `v{__version__}`, builds, checksums, runs the install smoke test, and
-  uploads artifacts with pinned actions, `contents: read`, concurrency, and a
-  15-minute timeout.
-
-## v0.4 extensions
-
-### Policy kernel (`canonical.py`, `policy.py`)
-
-- `load_policy(path)` parses TOML via `tomllib`; requires `version = 1` and
-  explicit `privacy_tier`; rejects unknown keys, bad types, non-positive
-  limits, empty/overlapping precision lists, traversal in roots, and non-int
-  thresholds (`PolicyError` → CLI exit 4).
-- `evaluate_policy(policy, topology, workload, receipt, engine=...,
-  model_path=..., endpoint_host=..., argv=..., base_dir=...)` returns
-  `PolicyDecision(allowed, violations, policy_hash)`. Violations sorted by
-  `(rule, device_alias, message)`. Rules: `privacy_tier`, `allowed_model_roots`,
-  `denied_precisions` / `allowed_precisions`, `max_temp_c`,
-  `max_projected_temp_c`, `require_flash_attn_for_ctx_over`,
-  `allow_host_ram_offload` / `max_host_ram_offload_gib`, `deny_by_default`.
-- `check_model_path` rejects URLs, NUL, `..` components, and resolves symlinks
-  with `Path.resolve(strict=False)` before the `is_relative_to(root)` prefix
-  check. `find_remote_references(argv)` flags host flags (`--host`, `--base-url`,
-  ...) and remote URL schemes with non-loopback hosts.
-- `policy_hash = sha256(canonical_json(policy.to_document()))` — independent
-  of TOML key order.
-
-### Receipts (`receipts.py`)
-
-- `build_receipt(...)` builds the canonical schema `1.0` document, masks
-  topology (`dev-<hash>` aliases, `pci_bus_id="masked"`), sanitizes workload
-  and argv (home paths → `<home>`, raw GPU UUIDs → aliases), embeds placement
-  summary + VRAM budget, and computes `receipt_hash` over canonical JSON
-  excluding `receipt_hash` and `signature`.
-- `sign_receipt` / `compute_signature`: HMAC-SHA256 over canonical receipt
-  excluding `signature`; key from explicit argument or
-  `SILICON_SCHED_RECEIPT_KEY`; never serialized.
-- `write_receipt_file` (single JSON, 0600, atomic) and `ReceiptLog` (JSONL,
-  `fcntl` lock file, full-chain validation before append, atomic replace).
-- `verify_receipts` / `verify_receipt_file` return `VerifyResult` with hash,
-  chain, and signature errors; empty logs fail with "no receipts found".
-- `lease_state_hash(store_path)` = opaque SHA-256 of the store file bytes (or
-  empty bytes when missing) used for `lease_pre_hash`/`lease_post_hash`.
-
-### Replay (`replay.py`)
-
-- `replay_receipt(receipt, policy=None, base_dir=None)` verifies the receipt
-  hash, reconstructs the masked topology (`Topology.from_dict`) and workload,
-  recomputes placement via `plan_placement` (empty active leases), rebuilds
-  placement summary, optionally re-evaluates a current policy, regenerates
-  llama/sd-cli argv when the recorded argv is recognizable, and emits sorted
-  `drift` entries `{field, recorded, current}`. Pure/offline; reports
-  `lease_mutations=false`, `cooldown_mutations=false`.
-
-### HTTP & CLI wiring
-
-- `serve` accepts `--policy`; `make_server(..., policy=...)`; `GET /v1/policy`
-  returns active policy document/hash or `policy: null` + no-policy hash;
-  `POST /v1/verify-receipt` verifies body receipts with env key; `/v1/plan`
-  applies policy (policy denial sets `ok=false`, `placement_ok=true`,
-  `exit_code=2`).
-- `plan`/`emit-cmd`/`run` accept `--policy` and `--receipt-out`; `run`
-  evaluates policy before lease acquisition/spawn; receipts record
-  `lease_pre_hash`/`lease_post_hash` around supervised runs.
-- `demo` adds `policy-remote-endpoint-denied` (local_only denies remote URL +
-  non-loopback host) and `receipt-chain-verified` (ephemeral key signed
-  2-receipt chain).
+| `4` | Config / input error (bad args, workload, config, missing tool) |
+| `1` | Other error (doctor found issues, unexpected runtime error) |
+| `143` | Supervised child terminated by the supervisor (thermal/reserve/telemetry/lease loss) |

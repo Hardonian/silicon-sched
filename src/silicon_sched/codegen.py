@@ -15,10 +15,11 @@ FlashAttention preference).
 from __future__ import annotations
 
 import shlex
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
-from .capabilities import capability_for, check_compatibility
+from .capabilities import build_visibility_env, capability_for, check_compatibility
 from .models import GPUDevice, PlacementReceipt, Topology, Workload
 from .scheduler import DEFAULT_HORIZON_MIN
 
@@ -38,6 +39,7 @@ class CommandPlan:
     warnings: tuple[str, ...]
     refusal_reasons: tuple[str, ...]
     engine: str = "llama"
+    environment: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,10 +49,18 @@ class CommandPlan:
             "profile": self.profile,
             "mtp_enabled": self.mtp_enabled,
             "argv": list(self.argv),
+            "environment": dict(self.environment),
             "shell_line": self.shell_line,
             "warnings": list(self.warnings),
             "refusal_reasons": list(self.refusal_reasons),
         }
+
+
+def _shell_line(environment: Mapping[str, str], argv: Sequence[str]) -> str:
+    """Shell line with explicit device-visibility env prefix, in argv device order."""
+    prefix = " ".join(f"{key}={shlex.quote(value)}" for key, value in environment.items())
+    line = shlex.join(argv)
+    return f"{prefix} {line}" if prefix else line
 
 
 def _resolve_prompt_profile(workload: Workload) -> str:
@@ -81,7 +91,7 @@ def _tensor_split_weights(gpus: list[GPUDevice], horizon_min: float) -> list[flo
     weights: list[float] = []
     for gpu in gpus:
         usable = max(gpu.vram_free_mib - gpu.reserve_mib, 1)
-        projected = gpu.temp_c + gpu.temp_slope_c_per_min * horizon_min
+        projected = gpu.temp_c + (gpu.temp_slope_c_per_min or 0.0) * horizon_min
         headroom = max(gpu.temp_limit_c - projected, 1.0)
         weights.append(float(usable) * headroom)
     return weights
@@ -133,6 +143,7 @@ def generate_command(
     port: int = 8080,
     horizon_min: float = DEFAULT_HORIZON_MIN,
     engine: str = "llama",
+    allow_mixed_vendor: bool = False,
 ) -> CommandPlan:
     """Build an engine command for a placement receipt.
 
@@ -150,6 +161,7 @@ def generate_command(
             workload,
             topology,
             model_path=model_path,
+            allow_mixed_vendor=allow_mixed_vendor,
         )
     if binary not in BINARIES:
         raise ValueError(f"binary must be one of {BINARIES}, got {binary!r}")
@@ -177,10 +189,17 @@ def generate_command(
     our_offload = receipt.mode == "gpu_plus_ram_offload"
     if our_offload and not workload.allow_cpu_offload:
         refusal.append("placement requires CPU offload but workload.allow_cpu_offload is false")
+    try:
+        visibility_env, vis_warnings = build_visibility_env(
+            selected, allow_mixed_vendor=allow_mixed_vendor
+        )
+    except ValueError as exc:
+        refusal.append(str(exc))
+        visibility_env, vis_warnings = {}, []
     if refusal:
         return refuse(refusal)
 
-    warnings: list[str] = []
+    warnings: list[str] = list(vis_warnings)
     argv: list[str] = [binary, "-m", model_path or workload.model_path]
     if binary == "llama-server":
         argv += ["--host", host, "--port", str(port)]
@@ -280,10 +299,11 @@ def generate_command(
         profile=profile,
         mtp_enabled=mtp_enabled,
         argv=argv_tuple,
-        shell_line=shlex.join(argv_tuple),
+        shell_line=_shell_line(visibility_env, argv_tuple),
         warnings=tuple(warnings),
         refusal_reasons=(),
         engine="llama",
+        environment=dict(visibility_env),
     )
 
 
@@ -293,6 +313,7 @@ def _generate_sdcli_command(
     topology: Topology,
     *,
     model_path: str | None = None,
+    allow_mixed_vendor: bool = False,
 ) -> CommandPlan:
     """Emit ``sd-cli`` flags (stable-diffusion.cpp) for image workloads."""
     profile = _resolve_prompt_profile(workload)
@@ -340,6 +361,14 @@ def _generate_sdcli_command(
                 "sd-cli: Pascal/Volta selected — use fp16 or quantized weights; "
                 "avoid fp8/bf16 (not natively supported on this silicon)."
             )
+    try:
+        visibility_env, vis_warnings = build_visibility_env(
+            selected, allow_mixed_vendor=allow_mixed_vendor
+        )
+    except ValueError as exc:
+        refusal.append(str(exc))
+        visibility_env, vis_warnings = {}, []
+    warnings.extend(vis_warnings)
     if refusal:
         return refuse(refusal)
 
@@ -365,8 +394,9 @@ def _generate_sdcli_command(
         profile=profile,
         mtp_enabled=False,
         argv=argv_tuple,
-        shell_line=shlex.join(argv_tuple),
+        shell_line=_shell_line(visibility_env, argv_tuple),
         warnings=tuple(warnings),
         refusal_reasons=(),
         engine="sdcli",
+        environment=dict(visibility_env),
     )

@@ -1,4 +1,4 @@
-"""Deterministic proof-carrying policy kernel (S19).
+"""Deterministic TOML policy gate (pre-exec lint).
 
 Declarative TOML policy loader with strict schema validation and zero side
 effects. Evaluation is a pure function: identical inputs produce identical
@@ -27,6 +27,7 @@ POLICY_VERSION = 1
 PRIVACY_TIERS = ("local_only", "standard")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "[::1]"})
 _URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_HOSTPORT_RE = re.compile(r"^(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*):(?P<port>\d{1,5})$")
 _REMOTE_SCHEMES = frozenset({"http", "https", "ws", "wss", "grpc", "hf", "s3", "gs", "ssh"})
 _HOST_FLAGS = frozenset(
     {
@@ -53,6 +54,42 @@ _TOP_LEVEL_KEYS = frozenset(
         "allow_host_ram_offload",
         "max_host_ram_offload_gib",
         "require_flash_attn_for_ctx_over",
+        "allowed_engines",
+        "allowed_flags",
+        "allow_missing_dtypes",
+    }
+)
+VALID_ENGINES = ("llama", "sdcli")
+#: argv flags that name a model/file path which must live under allowed_model_roots.
+MODEL_PATH_FLAGS = frozenset(
+    {
+        "-m",
+        "--model",
+        "--model-path",
+        "--lora",
+        "--mmproj",
+        "--draft-model",
+        "--vae",
+        "--control-net",
+        "--clip-model",
+        "--t5xxl",
+    }
+)
+#: argv flags that always imply a remote fetch regardless of the value shape.
+REMOTE_REPO_FLAGS = frozenset({"--hf-repo", "-hf", "--hf-file", "--model-url", "--lora-url"})
+#: Environment variables that point a runtime at a remote service or proxy.
+REMOTE_ENV_KEYS = frozenset(
+    {
+        "HF_ENDPOINT",
+        "HUGGINGFACE_HUB_ENDPOINT",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "FTP_PROXY",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "OLLAMA_HOST",
     }
 )
 _REQUIRED_KEYS = ("version", "privacy_tier")
@@ -74,7 +111,28 @@ class Policy:
     allow_host_ram_offload: bool = False
     max_host_ram_offload_gib: float | None = None
     require_flash_attn_for_ctx_over: int | None = None
+    allowed_engines: tuple[str, ...] = ()
+    allowed_flags: tuple[str, ...] = ()
+    allow_missing_dtypes: bool = False
     version: int = POLICY_VERSION
+
+    def __post_init__(self) -> None:
+        if self.privacy_tier not in PRIVACY_TIERS:
+            raise PolicyError(
+                f"policy: privacy_tier must be one of {PRIVACY_TIERS}, got {self.privacy_tier!r}"
+            )
+        engines = tuple(sorted(item.lower() for item in self.allowed_engines))
+        invalid_engines = sorted(set(engines) - set(VALID_ENGINES))
+        if invalid_engines:
+            raise PolicyError(
+                f"policy: allowed_engines contains unknown engine(s): {', '.join(invalid_engines)}"
+            )
+        object.__setattr__(self, "allowed_engines", engines)
+        flags = tuple(sorted(set(self.allowed_flags)))
+        bad_flags = [flag for flag in flags if not flag.startswith("-")]
+        if bad_flags:
+            raise PolicyError(f"policy: allowed_flags entries must start with '-': {bad_flags!r}")
+        object.__setattr__(self, "allowed_flags", flags)
 
     def to_document(self) -> dict[str, Any]:
         return {
@@ -89,6 +147,9 @@ class Policy:
             "allow_host_ram_offload": self.allow_host_ram_offload,
             "max_host_ram_offload_gib": self.max_host_ram_offload_gib,
             "require_flash_attn_for_ctx_over": self.require_flash_attn_for_ctx_over,
+            "allowed_engines": list(self.allowed_engines),
+            "allowed_flags": list(self.allowed_flags),
+            "allow_missing_dtypes": self.allow_missing_dtypes,
         }
 
     def policy_hash(self) -> str:
@@ -232,6 +293,17 @@ def load_policy(path: str | Path) -> Policy:
     if "require_flash_attn_for_ctx_over" in data:
         raw_threshold = _expect_number(data, "require_flash_attn_for_ctx_over", integer=True)
         require_flash_attn_for_ctx_over = int(raw_threshold)
+    allowed_engines: tuple[str, ...] = ()
+    if "allowed_engines" in data:
+        allowed_engines = tuple(
+            sorted(item.lower() for item in _expect_string_list(data, "allowed_engines"))
+        )
+    allowed_flags: tuple[str, ...] = ()
+    if "allowed_flags" in data:
+        allowed_flags = _expect_string_list(data, "allowed_flags")
+    allow_missing_dtypes = (
+        _expect_bool(data, "allow_missing_dtypes") if "allow_missing_dtypes" in data else False
+    )
 
     return Policy(
         privacy_tier=privacy_tier,
@@ -244,6 +316,9 @@ def load_policy(path: str | Path) -> Policy:
         allow_host_ram_offload=allow_host_ram_offload,
         max_host_ram_offload_gib=max_host_ram_offload_gib,
         require_flash_attn_for_ctx_over=require_flash_attn_for_ctx_over,
+        allowed_engines=allowed_engines,
+        allowed_flags=allowed_flags,
+        allow_missing_dtypes=allow_missing_dtypes,
         version=POLICY_VERSION,
     )
 
@@ -282,8 +357,62 @@ def _remote_url_ref(token: str) -> str | None:
     return None
 
 
+def extract_model_paths(argv: Sequence[str]) -> list[str]:
+    """Return every path value named by a model/file flag in ``argv`` (in order)."""
+    paths: list[str] = []
+    tokens = list(argv)
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.startswith("-") and "=" in token:
+            flag, _, value = token.partition("=")
+            if flag.lower() in MODEL_PATH_FLAGS and value:
+                paths.append(value)
+            index += 1
+            continue
+        if token.lower() in MODEL_PATH_FLAGS and index + 1 < len(tokens):
+            paths.append(tokens[index + 1])
+            index += 2
+            continue
+        index += 1
+    return paths
+
+
+def extract_flags(argv: Sequence[str]) -> list[str]:
+    """Return sorted unique flag names present in ``argv`` (value part stripped)."""
+    flags: set[str] = set()
+    for token in argv:
+        if not token.startswith("-") or token == "-":
+            continue
+        flag = token.split("=", 1)[0]
+        flags.add(flag)
+    return sorted(flags)
+
+
+def find_remote_env_references(env: Mapping[str, str]) -> list[str]:
+    """Return remote endpoints/proxies configured through environment variables."""
+    refs: list[str] = []
+    for key in sorted(env):
+        if key.upper() not in REMOTE_ENV_KEYS:
+            continue
+        value = str(env[key]).strip()
+        if not value:
+            continue
+        host: str | None
+        if _looks_like_url(value):
+            host = _url_host(value)
+        else:
+            host = (
+                value.split("/", 1)[0].rsplit(":", 1)[0] if ":" in value else value.split("/", 1)[0]
+            )
+        if host is not None and host_is_loopback(host):
+            continue
+        refs.append(f"{key}={sanitize_string(value)}")
+    return sorted(set(refs))
+
+
 def find_remote_references(argv: Sequence[str]) -> list[str]:
-    """Return sorted remote URLs / non-loopback hosts found in an argv list."""
+    """Return sorted remote URLs / non-loopback hosts / remote-repo flags in argv."""
     refs: list[str] = []
     tokens = list(argv)
     index = 0
@@ -291,6 +420,17 @@ def find_remote_references(argv: Sequence[str]) -> list[str]:
         token = tokens[index]
         flag = token.split("=", 1)[0] if "=" in token else token
         value: str | None = None
+        if flag.lower() in REMOTE_REPO_FLAGS:
+            if token == flag and index + 1 < len(tokens):
+                value = tokens[index + 1]
+                index += 2
+            elif "=" in token:
+                value = token.split("=", 1)[1]
+                index += 1
+            else:
+                index += 1
+            refs.append(f"{flag} {value}".strip())
+            continue
         if flag in _HOST_FLAGS and token == flag and index + 1 < len(tokens):
             value = tokens[index + 1]
             index += 2
@@ -315,6 +455,9 @@ def find_remote_references(argv: Sequence[str]) -> list[str]:
         try:
             address = ipaddress.ip_address(stripped)
         except ValueError:
+            hostport = _HOSTPORT_RE.match(token)
+            if hostport is not None and not host_is_loopback(hostport.group("host")):
+                refs.append(token)
             continue
         if not address.is_loopback:
             refs.append(token)
@@ -322,7 +465,12 @@ def find_remote_references(argv: Sequence[str]) -> list[str]:
 
 
 def check_model_path(model_path: str, roots: Sequence[str], base_dir: Path) -> tuple[bool, str]:
-    """Strict normalized path prefix check (blocks traversal + escaping symlinks)."""
+    """Strict normalized path prefix check (blocks traversal + escaping symlinks).
+
+    Uses ``os.path.realpath`` for both the candidate and each root. This is a
+    userspace evaluation-time check and retains a TOCTOU window before the
+    spawned engine reopens the path; it is not a kernel sandbox.
+    """
     if not model_path.strip():
         return False, "model path is empty"
     if "\x00" in model_path:
@@ -332,19 +480,18 @@ def check_model_path(model_path: str, roots: Sequence[str], base_dir: Path) -> t
     raw = Path(model_path)
     if any(part == ".." for part in raw.parts):
         return False, f"model path contains traversal component '..': {sanitize_string(model_path)}"
-    candidate = raw if raw.is_absolute() else base_dir / raw
-    try:
-        resolved = candidate.resolve(strict=False)
-    except OSError as exc:
-        return False, f"model path cannot be resolved: {sanitize_string(str(exc))}"
+    base_str = os.path.realpath(os.fspath(base_dir))
+    candidate_str = os.fspath(raw) if raw.is_absolute() else os.path.join(base_str, os.fspath(raw))
+    resolved = os.path.realpath(candidate_str)
     for root in roots:
-        root_path = Path(root)
-        root_abs = root_path if root_path.is_absolute() else base_dir / root_path
+        root_str = os.fspath(Path(root))
+        root_abs = root_str if os.path.isabs(root_str) else os.path.join(base_str, root_str)
+        root_resolved = os.path.realpath(root_abs)
         try:
-            root_resolved = root_abs.resolve(strict=False)
-        except OSError:
+            common = os.path.commonpath([resolved, root_resolved])
+        except ValueError:
             continue
-        if resolved == root_resolved or resolved.is_relative_to(root_resolved):
+        if common == root_resolved:
             return True, ""
     return (
         False,
@@ -363,6 +510,7 @@ def evaluate_policy(
     endpoint_host: str | None = None,
     argv: Sequence[str] = (),
     base_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> PolicyDecision:
     """Evaluate all policy rules against a placement + optional emitted command."""
     base = base_dir if base_dir is not None else Path.cwd()
@@ -405,11 +553,28 @@ def evaluate_policy(
                     None,
                 )
             )
+        if env:
+            for reference in find_remote_env_references(env):
+                violations.append(
+                    RuleViolation(
+                        "privacy_tier",
+                        "privacy_tier=local_only refuses remote environment variable "
+                        f"{sanitize_string(reference)}",
+                        None,
+                    )
+                )
 
     if policy.allowed_model_roots:
-        path_ok, reason = check_model_path(effective_model_path, policy.allowed_model_roots, base)
-        if not path_ok:
-            violations.append(RuleViolation("allowed_model_roots", sanitize_string(reason), None))
+        # Validate the declared model path AND every model/file path in the
+        # argv that will actually be executed (the previous code only checked
+        # workload.model_path, so `run -- llama-server -m /anything` bypassed).
+        candidate_paths = list(dict.fromkeys([effective_model_path, *extract_model_paths(argv)]))
+        for candidate_path in candidate_paths:
+            path_ok, reason = check_model_path(candidate_path, policy.allowed_model_roots, base)
+            if not path_ok:
+                violations.append(
+                    RuleViolation("allowed_model_roots", sanitize_string(reason), None)
+                )
 
     requested_precisions = sorted({dtype.strip().lower() for dtype in workload.requires_dtypes})
     for dtype in requested_precisions:
@@ -438,7 +603,7 @@ def evaluate_policy(
                 )
             )
         if policy.max_projected_temp_c is not None:
-            projected = gpu.temp_c + gpu.temp_slope_c_per_min * DEFAULT_HORIZON_MIN
+            projected = gpu.temp_c + (gpu.temp_slope_c_per_min or 0.0) * DEFAULT_HORIZON_MIN
             if projected >= policy.max_projected_temp_c:
                 violations.append(
                     RuleViolation(
@@ -493,7 +658,39 @@ def evaluate_policy(
                     )
                 )
 
+    if policy.allowed_engines and engine.strip().lower() not in policy.allowed_engines:
+        violations.append(
+            RuleViolation(
+                "allowed_engines",
+                f"engine {engine!r} is not in policy allowed_engines "
+                f"({', '.join(policy.allowed_engines)})",
+                None,
+            )
+        )
+
+    if policy.allowed_flags:
+        allowed_flag_set = set(policy.allowed_flags)
+        disallowed_flags = [flag for flag in extract_flags(argv) if flag not in allowed_flag_set]
+        if disallowed_flags:
+            violations.append(
+                RuleViolation(
+                    "allowed_flags",
+                    "argv flag(s) not permitted by policy allowed_flags: "
+                    + ", ".join(disallowed_flags),
+                    None,
+                )
+            )
+
     if policy.deny_by_default:
+        if not workload.requires_dtypes and not policy.allow_missing_dtypes:
+            violations.append(
+                RuleViolation(
+                    "deny_by_default",
+                    "deny_by_default refuses a workload with no declared requires_dtypes "
+                    "(set allow_missing_dtypes = true to exempt)",
+                    None,
+                )
+            )
         if not policy.allowed_precisions:
             violations.append(
                 RuleViolation(

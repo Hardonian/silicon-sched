@@ -1,29 +1,84 @@
 """Supervised process runner.
 
-Wraps any local command under a lease: acquires the lease, exports
-``CUDA_VISIBLE_DEVICES`` in receipt order, polls injectable telemetry, and
-terminates the child (SIGTERM -> grace -> SIGKILL) on thermal trip or reserve
-breach. The lease is always released in ``finally``.
+Wraps a local command under a lease:
+
+* acquires the lease, builds a strict allowlisted child environment (secrets
+  and signing keys never leak to the child), and exports the correct
+  vendor device-visibility variables (CUDA / HIP+ROCR / ZE) in receipt order;
+* spawns the child in a new session and terminates the **entire process
+  group** (``SIGTERM -> grace -> SIGKILL``) on timeout, thermal trip, reserve
+  breach, telemetry loss or lease loss, verifying the group is gone before the
+  lease is released;
+* fails closed when telemetry fails N consecutive times and honours failed
+  lease renewals (no more silent unsupervised execution);
+* computes a rolling thermal slope during the run and trips on the projected
+  temperature, not only on the instantaneous reading.
 """
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import os
 import signal
 import subprocess
+import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from .capabilities import build_visibility_env
 from .lease import LeaseManager
 from .models import AdmissionDenied, GPUDevice, Lease, Topology, Workload
-from .probe import ProbeError, probe_live
+from .probe import ProbeError, probe_live_outcome
 from .telemetry import RunTelemetryRecord, TelemetryRecorder, device_alias, device_class
 
 TelemetryFn = Callable[[], Sequence[GPUDevice]]
 MetricsFn = Callable[[], tuple[float | None, float | None]]
+
+#: Child environment allowlist. Nothing else is inherited unless named in
+#: ``env_pass``. The receipt signing key is never passed, even via ``env_pass``.
+ALLOWED_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "USER",
+    "LOGNAME",
+)
+ALWAYS_STRIPPED_KEYS: tuple[str, ...] = ("SILICON_SCHED_RECEIPT_KEY",)
+STRIPPED_ENV_EXACT: tuple[str, ...] = (
+    "HF_TOKEN",
+    "HF_ENDPOINT",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+)
+STRIPPED_ENV_PREFIXES: tuple[str, ...] = ("OPENAI_", "ANTHROPIC_", "AWS_")
+REMOTE_ENV_KEYS: tuple[str, ...] = (
+    "HF_ENDPOINT",
+    "HUGGINGFACE_HUB_ENDPOINT",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "ANTHROPIC_BASE_URL",
+    "OLLAMA_HOST",
+)
+
+#: Default consecutive telemetry failures tolerated before failing closed.
+DEFAULT_MAX_TELEMETRY_FAILURES = 3
+#: Hysteresis on top of the lease allocation before a reserve breach trips.
+DEFAULT_RESERVE_HYSTERESIS_MIB = 1024
+#: Rolling window and projection horizon for the respiratory thermal slope trip.
+SLOPE_WINDOW_S = 60.0
+SLOPE_MIN_SPAN_S = 0.5
+SLOPE_HORIZON_MIN = 2.0
+PGID_POLL_S = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,39 +90,107 @@ class RunResult:
     duration_s: float
     released: bool
     denied: AdmissionDenied | None = None
+    warnings: tuple[str, ...] = ()
+    process_tree_alive: bool = False
+    fencing_epoch: int = 0
+
+
+def build_child_env(
+    visibility_env: Mapping[str, str],
+    *,
+    env_source: Mapping[str, str] | None = None,
+    env_pass: Sequence[str] = (),
+    strip_remote_env: bool = False,
+) -> dict[str, str]:
+    """Build the child environment from an allowlist plus explicit opt-ins."""
+    source = dict(os.environ if env_source is None else env_source)
+    env: dict[str, str] = {}
+    for key in ALLOWED_ENV_KEYS:
+        if key in source:
+            env[key] = source[key]
+    for key in env_pass:
+        upper = key.upper()
+        if upper in ALWAYS_STRIPPED_KEYS:
+            continue
+        if strip_remote_env and upper in REMOTE_ENV_KEYS:
+            continue
+        if key in source:
+            env[key] = source[key]
+    env.update(visibility_env)
+    return env
+
+
+def _pdeathsig_preexec() -> None:
+    """Ask Linux to SIGTERM the child if the runner dies unexpectedly."""
+    if sys.platform != "linux":
+        return
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        pr_set_pdeathsig = 1
+        libc.prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+    except Exception:  # pragma: no cover - best effort only
+        return
 
 
 def default_telemetry() -> Sequence[GPUDevice]:
-    """Best-effort live GPU telemetry; returns an empty sequence on probe failure."""
-    try:
-        return probe_live().gpus
-    except ProbeError:
-        return ()
+    """Live GPU telemetry. Raises ``ProbeError`` on failure: never silently empty."""
+    outcome = probe_live_outcome()
+    if outcome.topology is None:
+        detail = "; ".join(outcome.errors) or "no GPU telemetry available"
+        raise ProbeError(detail)
+    if outcome.errors:
+        raise ProbeError("degraded GPU telemetry: " + "; ".join(outcome.errors))
+    return outcome.topology.gpus
 
 
-def _terminate(proc: subprocess.Popen[bytes], grace_s: float) -> None:
-    if proc.poll() is not None:
-        return
+def _pgid_alive(pgid: int) -> bool:
     try:
-        proc.send_signal(signal.SIGTERM)
+        os.killpg(pgid, 0)
     except ProcessLookupError:
-        return
-    try:
-        proc.wait(timeout=max(grace_s, 0.0))
-    except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_pgid_gone(pgid: int, timeout_s: float) -> bool:
+    deadline = time.monotonic() + max(timeout_s, 0.0)
+    while time.monotonic() < deadline:
+        if not _pgid_alive(pgid):
+            return True
+        time.sleep(PGID_POLL_S)
+    return not _pgid_alive(pgid)
+
+
+def _killpg(pgid: int, sig: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, sig)
+
+
+def _terminate(proc: subprocess.Popen[bytes], grace_s: float) -> bool:
+    """Terminate the child and every process in its group.
+
+    Returns ``True`` only when the process group has no survivors. A surviving
+    group is never hidden: the caller keeps the lease instead of releasing it.
+    """
+    pgid = proc.pid
+    grace = max(grace_s, 0.0)
+    deadline = time.monotonic() + grace
+    if proc.poll() is None or _pgid_alive(pgid):
+        _killpg(pgid, signal.SIGTERM)
+    if proc.poll() is None:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=5.0)
-
-
-def _sample_telemetry(telemetry_fn: TelemetryFn | None) -> Sequence[GPUDevice]:
-    if telemetry_fn is None:
-        return ()
-    try:
-        return telemetry_fn()
-    except Exception:  # telemetry must never crash the supervised child
-        return ()
+            proc.wait(timeout=grace)
+    while time.monotonic() < deadline and _pgid_alive(pgid):
+        time.sleep(PGID_POLL_S)
+    if proc.poll() is None or _pgid_alive(pgid):
+        _killpg(pgid, signal.SIGKILL)
+        if proc.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
+    if _pgid_alive(pgid):
+        return _wait_pgid_gone(pgid, 5.0)
+    return True
 
 
 def _trip_from_samples(
@@ -75,6 +198,8 @@ def _trip_from_samples(
     gpu_by_uuid: dict[str, GPUDevice],
     lease: Lease,
     workload: Workload,
+    *,
+    reserve_hysteresis_mib: int = DEFAULT_RESERVE_HYSTERESIS_MIB,
 ) -> str | None:
     for sample in samples:
         if sample.uuid not in lease.uuid_allocations:
@@ -84,7 +209,11 @@ def _trip_from_samples(
             continue
         if sample.temp_c >= min(gpu.temp_limit_c, workload.max_temp_c):
             return "thermal_trip"
-        if sample.vram_free_mib < gpu.reserve_mib:
+        used_mib = max(sample.vram_total_mib - sample.vram_free_mib, 0)
+        budget_mib = (
+            lease.uuid_allocations[sample.uuid] + gpu.reserve_mib + max(reserve_hysteresis_mib, 0)
+        )
+        if used_mib > budget_mib:
             return "reserve_breach"
     return None
 
@@ -121,6 +250,46 @@ def _track_samples(
         state.previous[uuid] = (sample_time, sample.temp_c)
 
 
+def _slope_trip(
+    samples: Sequence[GPUDevice],
+    gpu_by_uuid: dict[str, GPUDevice],
+    lease: Lease,
+    workload: Workload,
+    history: dict[str, list[tuple[float, float]]],
+    now_mono: float,
+) -> str | None:
+    """Predictive thermal trip from a rolling least-squares slope (C/min)."""
+    for sample in samples:
+        uuid = sample.uuid
+        if uuid not in lease.uuid_allocations or uuid not in gpu_by_uuid:
+            continue
+        gpu = gpu_by_uuid[uuid]
+        points = history.setdefault(uuid, [])
+        points.append((now_mono, sample.temp_c))
+        cutoff = now_mono - SLOPE_WINDOW_S
+        while points and points[0][0] < cutoff:
+            points.pop(0)
+        if len(points) < 3:
+            continue
+        span = points[-1][0] - points[0][0]
+        if span < SLOPE_MIN_SPAN_S:
+            continue
+        count = len(points)
+        mean_t = sum(point[0] for point in points) / count
+        mean_v = sum(point[1] for point in points) / count
+        denom = sum((point[0] - mean_t) ** 2 for point in points)
+        if denom <= 0:
+            continue
+        slope_per_s = sum((point[0] - mean_t) * (point[1] - mean_v) for point in points) / denom
+        if slope_per_s <= 0:
+            continue
+        ceiling = min(gpu.temp_limit_c, workload.max_temp_c)
+        projected = sample.temp_c + slope_per_s * 60.0 * SLOPE_HORIZON_MIN
+        if projected >= ceiling:
+            return "thermal_slope"
+    return None
+
+
 def run_supervised(
     command: Sequence[str],
     workload: Workload,
@@ -132,13 +301,21 @@ def run_supervised(
     grace_s: float = 5.0,
     max_seconds: float | None = None,
     now_fn: Callable[[], float] = time.time,
+    mono_fn: Callable[[], float] = time.monotonic,
     telemetry_recorder: TelemetryRecorder | None = None,
     metrics_fn: MetricsFn | None = None,
+    env_source: Mapping[str, str] | None = None,
+    env_pass: Sequence[str] = (),
+    strip_remote_env: bool = False,
+    allow_mixed_vendor: bool = False,
+    max_telemetry_failures: int = DEFAULT_MAX_TELEMETRY_FAILURES,
+    reserve_hysteresis_mib: int = DEFAULT_RESERVE_HYSTERESIS_MIB,
+    pre_spawn: Callable[[], str | None] | None = None,
 ) -> RunResult:
-    """Run ``command`` under a lease with thermal/reserve supervision."""
+    """Run ``command`` under a lease with fail-closed supervision."""
     if not command:
         raise ValueError("run_supervised requires a non-empty command")
-    acquired = manager.acquire(workload, topology, command=" ".join(command))
+    acquired = manager.acquire(workload, topology, command=list(command))
     if isinstance(acquired, AdmissionDenied):
         return RunResult(
             exit_code=2,
@@ -151,14 +328,51 @@ def run_supervised(
         )
 
     lease = acquired
-    env = os.environ.copy()
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(lease.uuids)
     gpu_by_uuid = {gpu.uuid: gpu for gpu in topology.gpus}
-    started = float(now_fn())
+    warnings: list[str] = []
+    selected_gpus = [gpu_by_uuid[uuid] for uuid in lease.uuids if uuid in gpu_by_uuid]
+    try:
+        visibility_env, vis_warnings = build_visibility_env(
+            selected_gpus, allow_mixed_vendor=allow_mixed_vendor
+        )
+    except ValueError as exc:
+        manager.release(lease.lease_id, reason="mixed_vendor_refused", healthy=False)
+        return RunResult(
+            exit_code=2,
+            lease_id=lease.lease_id,
+            selected_uuids=lease.uuids,
+            stop_reason="mixed_vendor_refused",
+            duration_s=0.0,
+            released=True,
+            warnings=(str(exc),),
+        )
+    warnings.extend(vis_warnings)
+    env = build_child_env(
+        visibility_env,
+        env_source=env_source,
+        env_pass=env_pass,
+        strip_remote_env=strip_remote_env,
+    )
+    if pre_spawn is not None:
+        denial = pre_spawn()
+        if denial:
+            manager.release(lease.lease_id, reason="policy_denied", healthy=False)
+            return RunResult(
+                exit_code=2,
+                lease_id=lease.lease_id,
+                selected_uuids=lease.uuids,
+                stop_reason="policy_denied",
+                duration_s=0.0,
+                released=True,
+                warnings=(denial,),
+            )
+
+    started_mono = float(mono_fn())
     proc: subprocess.Popen[bytes] | None = None
     exit_code = 1
     stop_reason = "exited"
     released = False
+    tree_clean = True
     peak_state = _PeakState(
         vram_used={uuid: 0 for uuid in lease.uuids},
         temp={
@@ -167,47 +381,97 @@ def run_supervised(
         slope_c_per_s={uuid: 0.0 for uuid in lease.uuids},
         previous={},
     )
+    slope_history: dict[str, list[tuple[float, float]]] = {uuid: [] for uuid in lease.uuids}
 
     try:
         try:
-            proc = subprocess.Popen(list(command), env=env, shell=False)
-        except OSError:
+            proc = subprocess.Popen(
+                list(command),
+                env=env,
+                shell=False,
+                start_new_session=True,
+                preexec_fn=_pdeathsig_preexec if sys.platform == "linux" else None,
+            )
+        except OSError as exc:
             stop_reason = "spawn_error"
             exit_code = 1
+            warnings.append(f"spawn failed: {exc}")
 
         if proc is not None:
-            last_heartbeat = started
+            last_heartbeat = float(now_fn())
+            consecutive_failures = 0
             while True:
                 rc = proc.poll()
                 if rc is not None:
                     break
                 now = float(now_fn())
-                if max_seconds is not None and now - started >= max_seconds:
+                now_mono = float(mono_fn())
+                if max_seconds is not None and now_mono - started_mono >= max_seconds:
                     stop_reason = "timeout"
-                    _terminate(proc, grace_s)
                     break
-                samples = _sample_telemetry(telemetry_fn)
-                _track_samples(samples, lease, gpu_by_uuid, now, peak_state)
-                trip = _trip_from_samples(samples, gpu_by_uuid, lease, workload)
+                if telemetry_fn is not None:
+                    try:
+                        samples: Sequence[GPUDevice] = telemetry_fn()
+                    except Exception as exc:
+                        consecutive_failures += 1
+                        if consecutive_failures == 1:
+                            warnings.append(
+                                "telemetry failure "
+                                f"{consecutive_failures}/{max_telemetry_failures}: "
+                                f"{type(exc).__name__}: {exc}"
+                            )
+                        if consecutive_failures >= max_telemetry_failures:
+                            stop_reason = "telemetry_lost"
+                            break
+                        samples = ()
+                    else:
+                        consecutive_failures = 0
+                else:
+                    samples = ()
+                _track_samples(samples, lease, gpu_by_uuid, now_mono, peak_state)
+                trip = _trip_from_samples(
+                    samples,
+                    gpu_by_uuid,
+                    lease,
+                    workload,
+                    reserve_hysteresis_mib=reserve_hysteresis_mib,
+                )
+                if trip is None:
+                    trip = _slope_trip(
+                        samples, gpu_by_uuid, lease, workload, slope_history, now_mono
+                    )
                 if trip is not None:
                     stop_reason = trip
-                    _terminate(proc, grace_s)
                     break
                 if lease.ttl_s > 0 and now - last_heartbeat >= max(lease.ttl_s / 2.0, 0.5):
-                    manager.renew(lease.lease_id)
+                    if not manager.renew(lease.lease_id):
+                        warnings.append(
+                            "lease_lost: lease renewal failed (reaped, expired or fenced); "
+                            "terminating supervised process group"
+                        )
+                        stop_reason = "lease_lost"
+                        break
                     last_heartbeat = now
                 time.sleep(max(poll_interval_s, 0.0))
+            tree_clean = _terminate(proc, grace_s)
             rc = proc.wait()
             # Terminated by the supervisor uses the SIGTERM convention (143).
             exit_code = (rc if rc >= 0 else 128 - rc) if stop_reason == "exited" else 143
+            if not tree_clean:
+                stop_reason = "process_tree_survived"
+                exit_code = 1
     finally:
-        if proc is not None and proc.poll() is None:
-            _terminate(proc, grace_s)
-        released = manager.release(
-            lease.lease_id,
-            reason=stop_reason,
-            healthy=(stop_reason == "exited" and exit_code == 0),
-        )
+        if proc is not None and (proc.poll() is None or _pgid_alive(proc.pid)):
+            tree_clean = _terminate(proc, grace_s) and tree_clean
+        if tree_clean:
+            released = manager.release(
+                lease.lease_id,
+                reason=stop_reason,
+                healthy=(stop_reason == "exited" and exit_code == 0),
+            )
+        else:
+            stop_reason = "process_tree_survived"
+            released = False
 
     if telemetry_recorder is not None:
         pp_tok_s: float | None = None
@@ -243,6 +507,9 @@ def run_supervised(
         lease_id=lease.lease_id,
         selected_uuids=lease.uuids,
         stop_reason=stop_reason,
-        duration_s=round(float(now_fn()) - started, 3),
+        duration_s=round(float(mono_fn()) - started_mono, 3),
         released=released,
+        warnings=tuple(warnings),
+        process_tree_alive=not tree_clean,
+        fencing_epoch=lease.fencing_epoch,
     )

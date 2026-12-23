@@ -103,7 +103,10 @@ class _Candidate:
 
 
 def _projected_temp(gpu: GPUDevice, horizon_min: float) -> float:
-    return gpu.temp_c + gpu.temp_slope_c_per_min * horizon_min
+    # A single-shot probe cannot measure a slope (None); treat unknown slope as
+    # zero for projection only and never claim it was measured.
+    slope = gpu.temp_slope_c_per_min or 0.0
+    return gpu.temp_c + slope * horizon_min
 
 
 def _score_gpu(
@@ -126,7 +129,7 @@ def _score_gpu(
     display = -weights["display"] if gpu.display_attached else 0.0
     headroom_ratio = max(0.0, min((gpu.temp_limit_c - projected) / gpu.temp_limit_c, 1.0))
     thermal_headroom = weights["thermal"] * headroom_ratio
-    slope_ratio = min(max(gpu.temp_slope_c_per_min, 0.0) / SLOPE_REFERENCE_C_PER_MIN, 1.0)
+    slope_ratio = min(max(gpu.temp_slope_c_per_min or 0.0, 0.0) / SLOPE_REFERENCE_C_PER_MIN, 1.0)
     thermal_slope = -weights["thermal"] * slope_ratio
     mem_class = 0.0
     if workload.preferred_mem_class and gpu.mem_type.startswith(workload.preferred_mem_class):
@@ -146,13 +149,24 @@ def _score_gpu(
 
 
 def _evaluate_gpu(
-    gpu: GPUDevice, workload: Workload, reserved_mib: int, horizon_min: float
+    gpu: GPUDevice,
+    workload: Workload,
+    reserved_mib: int,
+    horizon_min: float,
+    *,
+    in_cooldown: bool = False,
 ) -> tuple[_Candidate | None, list[str]]:
     """Apply hard eligibility filters to one GPU; return (candidate, reasons)."""
     reasons: list[str] = []
     compatible, compat_reasons = check_compatibility(gpu, workload)
     if not compatible:
         reasons.extend(compat_reasons)
+
+    if in_cooldown:
+        reasons.append(
+            "GPU is in a post-failure cooldown window after an unhealthy release; "
+            "wait for the cooldown to expire"
+        )
 
     usable_mib = gpu.vram_free_mib - reserved_mib - gpu.reserve_mib
     if usable_mib <= 0:
@@ -192,13 +206,15 @@ def evaluate_device(
     workload: Workload,
     reserved_mib: int,
     horizon_min: float = DEFAULT_HORIZON_MIN,
+    *,
+    in_cooldown: bool = False,
 ) -> tuple[_Candidate | None, list[str]]:
     """Public wrapper around the hard filter + scoring for one device.
 
     Used by explainability / simulation so every device gets the same exact
     eligibility reasons and score components as the solver.
     """
-    return _evaluate_gpu(gpu, workload, reserved_mib, horizon_min)
+    return _evaluate_gpu(gpu, workload, reserved_mib, horizon_min, in_cooldown=in_cooldown)
 
 
 def _pick_best(candidates: Sequence[_Candidate]) -> _Candidate:
@@ -454,14 +470,27 @@ def plan_placement(
     active_leases: Sequence[Lease | Mapping[str, Any]] = (),
     *,
     horizon_min: float = DEFAULT_HORIZON_MIN,
+    cooldown_uuids: Sequence[str] = (),
 ) -> PlacementReceipt:
-    """Compute a deterministic placement receipt for one workload."""
+    """Compute a deterministic placement receipt for one workload.
+
+    ``cooldown_uuids`` are devices inside a post-failure cooldown window; they
+    are rejected with an explicit reason. Pure function: cooldowns are passed
+    in, never read or written here.
+    """
     reserved = reserved_by_uuid(active_leases)
+    cooldowns = set(cooldown_uuids)
     candidates: list[_Candidate] = []
     candidates_by_uuid: dict[str, _Candidate] = {}
     hard_rejections: dict[str, list[str]] = {}
     for gpu in sorted(topology.gpus, key=lambda item: item.uuid):
-        candidate, reasons = _evaluate_gpu(gpu, workload, reserved.get(gpu.uuid, 0), horizon_min)
+        candidate, reasons = _evaluate_gpu(
+            gpu,
+            workload,
+            reserved.get(gpu.uuid, 0),
+            horizon_min,
+            in_cooldown=gpu.uuid in cooldowns,
+        )
         if candidate is None:
             hard_rejections[gpu.uuid] = reasons
         else:

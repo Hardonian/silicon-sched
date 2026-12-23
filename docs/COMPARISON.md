@@ -1,106 +1,98 @@
-# Comparison: silicon-sched vs Ollama, llama-swap, and vLLM
+# Comparison: where silicon-sched fits (and where it does not)
 
-silicon-sched is **not** an inference engine. It is a placement, capability,
-thermal, and lease layer that sits in front of one. The right question is not
-"which one wins" but "which one owns which decision".
+silicon-sched is **not** an inference engine, a scheduler daemon, or a sandbox.
+It is a single-host placement preflight + lease-led supervised launcher that
+sits in front of `llama-server`, `sd-cli`, `vllm`, ComfyUI, or plain Python
+jobs. The honest question is: which tool should own which decision?
 
 ## Decision ownership
 
-| Decision | silicon-sched | Ollama | llama-swap | vLLM |
-| --- | --- | --- | --- | --- |
-| Which GPU / GPUs should run this job? | Yes — deterministic, weighted, explainable | Heuristic from free VRAM | No — proxy for preconfigured servers | Tensor-parallel across a pool |
-| Hard dtype/architecture guards (FP8, BF16, FlashAttention) | Yes — fail closed, exact reasons | No | No | Runtime error after load |
-| Thermal ceiling and thermal-slope projection | Yes | No | No | No |
-| Cross-process exclusive GPU leases with crash reaping | Yes | No | No | No |
-| P2P-aware multi-GPU split penalties (NVLink / PCIe / none) | Yes | No | No | Assumes fast interconnect |
-| Host-RAM offload advisory (`--cpu-moe`, KV cache, AVX-512 warning) | Yes | Partial (model-level flags) | Pass-through flags | CPU offload limited |
-| Serves tokens / images | No | Yes | Yes (proxies llama.cpp) | Yes |
-| Model download / registry | No | Yes | No | No |
-| Request batching / continuous batching | No | Partial | No | Yes |
+| Decision | silicon-sched | `systemd-run --scope` + env | llama-swap | Ollama | vLLM | GPUStack | Slurm (GRES) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Mixed-arch capability guards + exact refusal reasons | **yes** (NVIDIA table solid; AMD/Intel/Apple baselines) | no | no | no | runtime error | partial | no |
+| Deterministic explainable placement | **yes** | no | no | heuristic | no | partial | no |
+| Device containment (kernel-enforced) | **no** | **yes** (`DeviceAllow=`, cgroup devices, `AllowedCPUs=`) | no | no | no | yes (containers) | **yes** |
+| Queue, priority ordering, preemption, fair share | **no** (priority is audit metadata) | no | no | no | no | no | **yes** |
+| Cross-process lease + crash residue detection | advisory file lease + fencing epoch | scope lifetime | N/A | N/A | N/A | DB scheduler | controller |
+| Multi-host coordination | **no** | no | no | no | no | yes | yes |
+| Metrics / structured logs / health | JSON request logs + opt-in JSONL telemetry | journal + systemd | proxy logs | metrics | rich | rich | rich |
+| Serves tokens/images | no | no | proxies engines | yes | yes | no | no |
 
-## Ollama
+## Against raw scripts + `systemd-run --scope`
 
-Ollama runs models and decides which GPU to use from free memory. That is fine
-on a single GPU or a homogeneous box. It has no capability table (an FP8 or
-BF16 model can be scheduled onto a card that cannot accelerate it), no thermal
-slope awareness, no cross-process lease, and no way to ask "why was this GPU
-rejected". On a mixed Pascal/Volta/Ampere rig, those are exactly the decisions
-that go wrong at 2 a.m.
+A ten-line script with `CUDA_VISIBLE_DEVICES`, `nvidia-smi --query-gpu`, and
+`systemd-run --scope -p DeviceAllow=...` already beats silicon-sched on
+**enforcement** (device cgroups, CPU affinity, kill-all semantics) and on
+**process lifetime** (scope teardown). silicon-sched wins only when you need:
 
-**Combine them:** use silicon-sched to place and lease, then run Ollama with an
-explicit `OLLAMA_SCHEDULER_...` / `CUDA_VISIBLE_DEVICES` pinned to the receipt.
+- per-architecture capability/dtype refusals with reasons (FP8/BF16/FlashAttention),
+- a deterministic weighted choice across heterogeneous cards,
+- the same placement knowledge baked into a generated engine command, and
+- an audit record of what was planned and admitted.
 
-## llama-swap
+If you only need "pin this job to GPU 1", use the script. If you need hostile
+workload isolation, use `systemd-run --scope` or a container with device cgroups
+— silicon-sched does not sandbox.
 
-llama-swap is a clean proxy that starts and stops preconfigured `llama.cpp`
-servers on request. It does not know about compute capabilities, thermal
-limits, or cross-caller VRAM ledgers; two clients requesting different servers
-are not arbitrated against each other at the GPU level.
+## Against llama-swap
 
-**Combine them:** let silicon-sched decide the placement for a server instance
-and lease the GPUs before llama-swap starts it.
+llama-swap is a proxy that starts/stops preconfigured `llama.cpp` servers on
+request. It does not arbitrate GPU capacity between unrelated callers, model
+capabilities, or thermals; that is by design. silicon-sched can plan a server
+instance and mark a lease before llama-swap starts it, but there is no built-in
+integration. For "one model at a time, hot swap" llama-swap is the better tool.
 
-## vLLM
+## Against Ollama
 
-vLLM is the right tool when you have a homogeneous pool of fast GPUs with
-NVLink and want high-throughput serving with tensor parallelism. It assumes
-fast interconnect, uniform compute capability, and it does not model thermal
-slope, per-GPU rejection reasons, or crash-proof leases across unrelated local
-processes. On mixed GeForce/Tesla datacenter cards, vLLM's tensor-parallel
-split is frequently slower than two independent single-GPU workers — which is
-why silicon-sched's `no_p2p` split penalty exists.
+Ollama owns model registry, loading, and serving; its placement is a free-VRAM
+heuristic. It has no per-dtype capability table, no lease arbitration across
+independent clients, and no explainable rejection reasons. On a mixed
+Pascal/Volta/Ampere rig those are the decisions that fail late. Combine:
+silicon-sched plans and prints `CUDA_VISIBLE_DEVICES`; run Ollama with that pin.
 
-**Combine them:** use silicon-sched only for single-GPU placement of vLLM
-instances, or for homogeneous subsets of your rig.
+## Against vLLM
+
+vLLM is the right tool for homogeneous fast GPUs with NVLink and throughput
+serving. It assumes uniform capability and fast interconnect, and reports many
+mistakes only at load/run time. silicon-sched is useful for single-GPU vLLM
+instances or for deciding whether a split on this rig is even sane (the
+`no_p2p` penalty). It is not a substitute for vLLM scheduling.
+
+## Against GPUStack and Slurm
+
+GPUStack and Slurm are real schedulers: queues, multi-host, container/cgroup
+isolation, fair share. silicon-sched has none of that. If you need any of
+those properties, use them. silicon-sched is for one box, one cooperative
+user, and a heterogeneous GPU mix — and for that box its "why this card"
+explanation and legacy capability guards are the differentiator.
 
 ## When silicon-sched is the wrong tool
 
 - You have one GPU and one workload. Use the engine directly.
-- You need multi-tenant, networked GPU scheduling across many machines. Use a
-  cluster scheduler (Kubernetes + device plugin, Slurm, Ray). silicon-sched is
-  local, single-host, and file-based by design.
+- You need preemption, fairness, queues, or multi-host. Use Slurm, GPUStack,
+  Kubernetes device plugins, or Ray.
+- You need process/filesystem/network isolation. Use `systemd-run --scope`,
+  containers, or VMs; the runner is not a sandbox.
 - You want a model server. This is not one.
-
-## v0.2 additions
-
-silicon-sched now also emits the llama.cpp invocation for the chosen placement
-(`emit-cmd` / `plan --emit-cmd`): exact argv, headroom-weighted tensor split,
-layer/row split mode, cache types, FlashAttention guard, RAM cache sizing, and
-MoE expert-offload flags with explicit warnings. The same placement receipt can
-still be handed to any other engine instead.
-
-The capability matrix is multi-vendor: NVIDIA Pascal through Blackwell, AMD
-CDNA 2/3 and RDNA 3/4, Intel Arc Alchemist/Battlemage, and Apple Silicon
-M1–M4 (unified memory). Probe coverage includes `rocm-smi`, `xpu-smi`, and
-Apple `sysctl`/`system_profiler` when present; missing tools are skipped
-gracefully.
-
-## v0.3 additions
-
-- `explain` exposes every score component and the VRAM budget behind a
-  placement, so "why not the P40?" has a numeric answer instead of a guess.
-- `simulate` demonstrates thermal backoff, lease contention, and cooldown
-  preservation on synthetic hardware without a real multi-GPU rig.
-- `emit-cmd --engine sdcli` covers stable-diffusion.cpp image workloads with
-  resolution/steps/cfg-scale flags and Pascal/Volta FP8/BF16 refusals.
-- `serve` adds read-only `/v1/*` endpoints (`/healthz`, `/v1/topology`,
-  `/v1/leases`, `/v1/plan`) for dashboards and shell wrappers without
-  mutating leases or cooldowns.
-- `scripts/verify_package.sh` and `.github/workflows/release.yml` provide a
-  reproducible wheel/sdist build with checksums and a fresh-venv smoke test.
 
 ## Design trade-offs
 
-- **File-based lease store instead of a daemon.** No service to babysit, no
-  port to lose, crash-safe via `flock` + atomic replace. Trade-off: local
-  filesystem reliability is assumed and it is not a security boundary against
-  other local users.
-- **Hard filters before scoring.** Incompatible GPUs are never "scored low" —
-  they are excluded with an exact reason. Trade-off: new GPU architectures
-  require an explicit capability-table entry (fail closed on purpose).
-- **No ML in placement.** Weights are constants you can read in
-  `scheduler.py` and unit tests assert them. Trade-off: no learned performance
-  model; latency tuning is the engine's job.
-- **Zero runtime dependencies.** Stdlib only, including a safe YAML subset
-  parser. Trade-off: exotic YAML features (anchors, tags, block scalars) are
-  rejected; use JSON if you need anything unusual.
+- **File-based lease store instead of a daemon.** No service to babysit; one
+  JSON file guarded by `flock`, shared locks for readers, atomic writes,
+  boot-id/PID-start identity, monotonic TTL, fencing epochs. Trade-off: it is
+  local-filesystem coordination, refused on NFS/FUSE-class mounts, and a lease
+  is advisory (a surviving process can still use the GPU).
+- **Hard filters before scoring.** Incompatible or cooled-down GPUs are
+  excluded with exact reasons, never "scored low". Trade-off: new architectures
+  need an explicit table entry; unknown NVIDIA names warn and use conservative
+  defaults.
+- **No ML in placement.** Weights are constants in `scheduler.py`; no learned
+  performance model, no GGUF introspection. VRAM demand is user-supplied and the
+  budget is a documented heuristic.
+- **Userspace policy, not a boundary.** Policy checks argv/env/model paths at
+  evaluation time and again before spawn; it cannot stop a child from opening
+  its own sockets or following a symlink swapped after the check.
+- **Zero runtime dependencies.** Python 3.11+ stdlib only, including a YAML
+  subset parser. Trade-off: exotic YAML is rejected; JSON is always accepted.
+- **No binary version probing yet.** `llama.cpp`/`sd-cli` flags churn; emitted
+  flags target recent builds and must be checked against your pinned binary.

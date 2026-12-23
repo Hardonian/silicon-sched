@@ -15,14 +15,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from types import FrameType
 from typing import Any, NoReturn
 
 from . import __version__
 from .api import LOOPBACK_HOSTS, make_server
+from .capabilities import capability_warnings_for_gpus
 from .codegen import CommandPlan, generate_command
 from .config import Config, ConfigError, apply_config, load_config
 from .demo import format_demo, run_demo
@@ -37,7 +42,7 @@ from .lease import (
 from .mini_yaml import MiniYamlError
 from .models import AdmissionDenied, PlacementReceipt, Topology, Workload
 from .policy import Policy, PolicyDecision, PolicyError, evaluate_policy, load_policy
-from .probe import ProbeError, load_topology, load_workload, probe_live
+from .probe import ProbeError, load_topology, load_workload, probe_live, probe_live_outcome
 from .profiles import PRESET_NAMES, get_preset
 from .receipts import (
     ReceiptError,
@@ -58,6 +63,8 @@ EXIT_ERROR = 1
 EXIT_DENIED = 2
 EXIT_BUSY = 3
 EXIT_INPUT = 4
+
+API_TOKEN_ENV = "SILICON_SCHED_API_TOKEN"
 
 
 class CliError(RuntimeError):
@@ -110,6 +117,7 @@ def _write_receipt(
     lease_post_hash: str | None = None,
     exit_code: int = 0,
     duration_s: float = 0.0,
+    fencing_epoch: int | None = None,
 ) -> None:
     if not path:
         return
@@ -126,6 +134,7 @@ def _write_receipt(
             lease_post_hash=lease_post_hash,
             exit_code=exit_code,
             duration_s=duration_s,
+            fencing_epoch=fencing_epoch,
         )
         if path.endswith(".jsonl"):
             ReceiptLog(path).append(document)
@@ -265,12 +274,28 @@ def format_receipt_text(receipt: PlacementReceipt, *, explain: bool = False) -> 
 
 
 def _cmd_probe(args: argparse.Namespace) -> int:
-    topology = load_topology(args.mock) if args.mock else probe_live()
+    warnings: tuple[str, ...] = ()
+    probe_errors: tuple[str, ...] = ()
+    if args.mock:
+        topology = load_topology(args.mock)
+    else:
+        outcome = probe_live_outcome()
+        if outcome.topology is None:
+            raise ProbeError("; ".join(outcome.errors) or "no GPU detected")
+        topology = outcome.topology
+        warnings = outcome.warnings
+        probe_errors = outcome.errors
     masked = not bool(args.show_uuids)
     display = _masked_topology(topology) if masked else topology
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    for errored in probe_errors:
+        print(f"probe_error: {errored}", file=sys.stderr)
     if args.json:
         payload = display.to_dict()
         payload["identifiers"] = "masked" if masked else "raw"
+        payload["warnings"] = list(warnings)
+        payload["probe_errors"] = list(probe_errors)
         print(_json_dump(payload))
         return EXIT_OK
     host = display.host
@@ -308,7 +333,16 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     manager = LeaseManager(_resolve_store(args, config))
     horizon = _horizon_min(config)
     policy = _load_policy(args.policy)
-    receipt = plan_placement(topology, workload, manager.active_leases(), horizon_min=horizon)
+    cap_warnings = capability_warnings_for_gpus(topology.gpus)
+    for warning in cap_warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    receipt = plan_placement(
+        topology,
+        workload,
+        manager.active_leases(),
+        horizon_min=horizon,
+        cooldown_uuids=manager.active_cooldown_uuids(),
+    )
     command: CommandPlan | None = None
     if args.emit_cmd:
         command = generate_command(
@@ -330,6 +364,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             engine=args.engine,
             model_path=args.model,
             argv=policy_argv,
+            env=os.environ,
         )
     policy_allowed = policy_decision.allowed if policy_decision is not None else True
     ok = receipt.ok and (command is None or command.ok) and policy_allowed
@@ -385,7 +420,16 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
     manager = LeaseManager(_resolve_store(args, config))
     horizon = _horizon_min(config)
     policy = _load_policy(args.policy)
-    receipt = plan_placement(topology, workload, manager.active_leases(), horizon_min=horizon)
+    cap_warnings = capability_warnings_for_gpus(topology.gpus)
+    for warning in cap_warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    receipt = plan_placement(
+        topology,
+        workload,
+        manager.active_leases(),
+        horizon_min=horizon,
+        cooldown_uuids=manager.active_cooldown_uuids(),
+    )
     command = generate_command(
         receipt,
         workload,
@@ -396,6 +440,7 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
         port=args.port,
         horizon_min=horizon,
         engine=args.engine,
+        allow_mixed_vendor=bool(args.allow_mixed_vendor),
     )
     policy_decision: PolicyDecision | None = None
     if policy is not None:
@@ -408,6 +453,16 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
             model_path=args.model,
             endpoint_host=args.host,
             argv=command.argv if command.ok else (),
+            env=os.environ,
+        )
+    if command.ok and manager.active_leases():
+        command = replace(
+            command,
+            warnings=(
+                *command.warnings,
+                f"--port {args.port} may collide with {len(manager.active_leases())} active "
+                "lease(s); pass --port to choose a free port",
+            ),
         )
     policy_allowed = policy_decision.allowed if policy_decision is not None else True
     success = command.ok and policy_allowed
@@ -466,11 +521,18 @@ def _cmd_lease(args: argparse.Namespace) -> int:
     if action == "acquire":
         workload = _resolve_workload(args.workload, config)
         topology = _resolve_topology(args.topology, config)
+        if (args.pid is not None) == bool(args.hold):
+            raise CliError(
+                "lease acquire requires exactly one of --pid <target_pid> or --hold; "
+                "the short-lived CLI process cannot hold a lease by itself"
+            )
+        owner_pid = args.pid if args.pid is not None else os.getpid()
         result = manager.acquire(
             workload,
             topology,
             command=args.command or "",
             wait_timeout_s=args.timeout,
+            pid=owner_pid,
         )
         if isinstance(result, AdmissionDenied):
             if args.json:
@@ -483,8 +545,25 @@ def _cmd_lease(args: argparse.Namespace) -> int:
         else:
             print(
                 f"{result.lease_id} uuids={','.join(result.uuids)} "
-                f"expires_at={result.expires_at:.0f}"
+                f"owner_pid={result.pid} expires_at={result.expires_at:.0f}"
             )
+        if args.hold:
+            stop = threading.Event()
+
+            def _handle_signal(signum: int, frame: FrameType | None) -> None:
+                stop.set()
+
+            previous: dict[signal.Signals, Any] = {}
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_signal)
+            try:
+                while not stop.wait(0.2):
+                    pass
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+                manager.release(result.lease_id, reason="manual", healthy=True)
         return EXIT_OK
     if action == "release":
         released = manager.release(args.lease_id, reason=args.reason)
@@ -504,12 +583,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
     policy = _load_policy(args.policy)
     command = list(args.cmd)
     engine = _detect_engine(command)
-    planned = plan_placement(topology, workload, manager.active_leases(), horizon_min=horizon)
+    planned = plan_placement(
+        topology,
+        workload,
+        manager.active_leases(),
+        horizon_min=horizon,
+        cooldown_uuids=manager.active_cooldown_uuids(),
+    )
     if args.dry_run:
         policy_decision: PolicyDecision | None = None
         if policy is not None:
             policy_decision = evaluate_policy(
-                policy, topology, workload, planned, engine=engine, argv=tuple(command)
+                policy,
+                topology,
+                workload,
+                planned,
+                engine=engine,
+                argv=tuple(command),
+                env=os.environ,
             )
         policy_allowed = policy_decision.allowed if policy_decision is not None else True
         ok = planned.ok and policy_allowed
@@ -542,7 +633,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     policy_decision = None
     if policy is not None:
         policy_decision = evaluate_policy(
-            policy, topology, workload, planned, engine=engine, argv=tuple(command)
+            policy,
+            topology,
+            workload,
+            planned,
+            engine=engine,
+            argv=tuple(command),
+            env=os.environ,
         )
     if policy_decision is not None and not policy_decision.allowed:
         message = "; ".join(v.message for v in policy_decision.violations)
@@ -583,6 +680,24 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
         metrics_fn = _metrics
     lease_pre_hash = lease_state_hash(manager.store_path)
+    pre_spawn = None
+    if policy is not None:
+
+        def _recheck_policy() -> str | None:
+            decision = evaluate_policy(
+                policy,
+                topology,
+                workload,
+                planned,
+                engine=engine,
+                argv=tuple(command),
+                env=os.environ,
+            )
+            if decision.allowed:
+                return None
+            return "POLICY DENIED: " + "; ".join(v.message for v in decision.violations)
+
+        pre_spawn = _recheck_policy
     result = run_supervised(
         command,
         workload,
@@ -594,7 +709,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         max_seconds=args.max_seconds,
         telemetry_recorder=recorder,
         metrics_fn=metrics_fn,
+        env_pass=tuple(args.env_pass or ()),
+        strip_remote_env=policy is not None and policy.privacy_tier == "local_only",
+        allow_mixed_vendor=bool(args.allow_mixed_vendor),
+        pre_spawn=pre_spawn,
     )
+    for warning in result.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
     lease_post_hash = lease_state_hash(manager.store_path)
     if result.denied is not None:
         if args.json:
@@ -623,6 +744,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "stop_reason": result.stop_reason,
         "duration_s": result.duration_s,
         "released": result.released,
+        "fencing_epoch": result.fencing_epoch,
+        "warnings": list(result.warnings),
     }
     if policy_decision is not None:
         payload["policy_decision"] = policy_decision.to_dict()
@@ -638,7 +761,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         cli_exit = EXIT_INPUT
     elif result.stop_reason == "timeout":
         cli_exit = EXIT_BUSY
-    elif result.stop_reason in ("thermal_trip", "reserve_breach"):
+    elif result.stop_reason in (
+        "thermal_trip",
+        "thermal_slope",
+        "reserve_breach",
+        "telemetry_lost",
+        "lease_lost",
+    ):
         cli_exit = 143
     else:
         cli_exit = result.exit_code if 0 <= result.exit_code <= 255 else EXIT_ERROR
@@ -655,6 +784,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             lease_post_hash=lease_post_hash,
             exit_code=cli_exit,
             duration_s=result.duration_s,
+            fencing_epoch=result.fencing_epoch,
         )
     return cli_exit
 
@@ -736,6 +866,7 @@ def _cmd_explain(args: argparse.Namespace) -> int:
         workload,
         manager.active_leases(),
         horizon_min=_horizon_min(config),
+        cooldown_uuids=manager.active_cooldown_uuids(),
     )
     if args.json:
         print(_json_dump(data))
@@ -760,13 +891,20 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
     if not path.is_file():
         raise CliError(f"receipt path is not a file: {args.path}")
     try:
-        result = verify_receipt_file(path)
+        result = verify_receipt_file(
+            path,
+            require_signature=bool(args.require_signature),
+            expected_count=args.expected_count,
+            expected_tail_hash=args.expected_tail_hash,
+        )
     except (ReceiptError, OSError) as exc:
         raise CliError(f"cannot read receipt: {exc}") from exc
     if args.json:
         print(_json_dump(result.to_dict()))
     else:
-        print(f"verify-receipt: {'VALID' if result.ok else 'INVALID'}")
+        verdict = "VALID" if result.ok else "INVALID"
+        auth = "authenticated" if result.authenticated else "unauthenticated"
+        print(f"verify-receipt: {verdict} ({auth})")
         print(f"receipts checked: {result.receipts_checked}")
         print(f"signatures verified: {result.signatures_verified}")
         if result.first_hash:
@@ -809,6 +947,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     topology = _resolve_topology(args.topology, config)
     manager = LeaseManager(_resolve_store(args, config))
     policy = _load_policy(args.policy)
+    topology_provider = None if args.topology else probe_live
     server = make_server(
         args.host,
         args.port,
@@ -817,6 +956,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         allow_non_loopback=bool(args.allow_non_loopback),
         horizon_min=_horizon_min(config),
         policy=policy,
+        topology_provider=topology_provider,
+        api_token=os.environ.get(API_TOKEN_ENV) or None,
     )
     raw_host = server.server_address[0]
     bind_host = (
@@ -860,8 +1001,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="silicon-sched",
         description=(
-            "Capability-aware, thermal-slope-aware, crash-proof scheduler for "
-            "mixed multi-GPU + big-RAM AI rigs."
+            "Capability-aware GPU placement planner and lease-managed supervised launcher "
+            "for single-host mixed multi-GPU + big-RAM AI rigs (no queue daemon, no "
+            "preemption; leases are userspace coordination, not a security boundary)."
         ),
     )
     parser.add_argument("--version", action="version", version=f"silicon-sched {__version__}")
@@ -897,7 +1039,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--receipt-out",
         metavar="PATH",
         default=None,
-        help="write proof-carrying receipt (JSON/.jsonl)",
+        help="write signed audit receipt (JSON/.jsonl; not proof of execution)",
     )
 
     emit = sub.add_parser("emit-cmd", help="emit a llama.cpp / sd-cli command for a workload")
@@ -914,13 +1056,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     emit.add_argument("--host", default="127.0.0.1")
     emit.add_argument("--port", type=int, default=8080)
+    emit.add_argument(
+        "--allow-mixed-vendor",
+        action="store_true",
+        help="allow a multi-GPU placement spanning vendors (device masking is then advisory)",
+    )
     emit.add_argument("--json", action="store_true")
     emit.add_argument("--policy", metavar="FILE", default=None, help="TOML policy file")
     emit.add_argument(
         "--receipt-out",
         metavar="PATH",
         default=None,
-        help="write proof-carrying receipt (JSON/.jsonl)",
+        help="write signed audit receipt (JSON/.jsonl; not proof of execution)",
     )
 
     explain = sub.add_parser(
@@ -945,7 +1092,20 @@ def build_parser() -> argparse.ArgumentParser:
     _add_workload_arg(lease_acquire)
     lease_acquire.add_argument("--topology", metavar="FILE")
     _add_store_args(lease_acquire)
-    lease_acquire.add_argument("--command", default="", help="command annotation for the audit log")
+    lease_acquire.add_argument(
+        "--command", default="", help="command annotation (stored sanitized + hashed)"
+    )
+    lease_acquire.add_argument(
+        "--pid",
+        type=int,
+        default=None,
+        help="PID of the process that will own the work (recorded with boot id + start time)",
+    )
+    lease_acquire.add_argument(
+        "--hold",
+        action="store_true",
+        help="block keeping the lease alive until SIGINT/SIGTERM, then release it",
+    )
     lease_acquire.add_argument(
         "--timeout",
         type=float,
@@ -979,6 +1139,18 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--telemetry", metavar="PATH", default=None, help="opt-in JSONL run telemetry path"
     )
+    run.add_argument(
+        "--env-pass",
+        action="append",
+        default=[],
+        metavar="KEY",
+        help="explicitly pass one host env var to the child (secrets/signing key still blocked)",
+    )
+    run.add_argument(
+        "--allow-mixed-vendor",
+        action="store_true",
+        help="allow a multi-GPU placement spanning vendors (device masking is then advisory)",
+    )
     run.add_argument("--pp-tok-s", type=float, default=None, help="observed prompt tok/s")
     run.add_argument("--tg-tok-s", type=float, default=None, help="observed generation tok/s")
     run.add_argument("--policy", metavar="FILE", default=None, help="TOML policy file")
@@ -986,7 +1158,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--receipt-out",
         metavar="PATH",
         default=None,
-        help="write proof-carrying receipt (JSON/.jsonl)",
+        help="write signed audit receipt (JSON/.jsonl; not proof of execution)",
     )
 
     doctor = sub.add_parser("doctor", help="check lease store health")
@@ -1011,7 +1183,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     demo.add_argument("--json", action="store_true")
 
-    serve = sub.add_parser("serve", help="serve the loopback-only HTTP API")
+    serve = sub.add_parser(
+        "serve",
+        help=(
+            "serve the hardened loopback-only HTTP API (set SILICON_SCHED_API_TOKEN to "
+            "require a bearer token for /v1/verify-receipt signature checks)"
+        ),
+    )
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=11490)
     serve.add_argument("--topology", metavar="FILE")
@@ -1024,10 +1202,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     verify_receipt = sub.add_parser(
-        "verify-receipt", help="verify receipt hash, signature and chain"
+        "verify-receipt", help="verify receipt hash, chain, seq and optional HMAC signature"
     )
     verify_receipt.add_argument("path", help="receipt JSON file or JSONL receipt log")
     verify_receipt.add_argument("--json", action="store_true")
+    verify_receipt.add_argument(
+        "--require-signature",
+        action="store_true",
+        help="fail unless every receipt verifies with the HMAC key (authenticated)",
+    )
+    verify_receipt.add_argument(
+        "--expected-count",
+        type=int,
+        default=None,
+        help="fail if the log does not contain exactly this many receipts (tail-truncation check)",
+    )
+    verify_receipt.add_argument(
+        "--expected-tail-hash",
+        default=None,
+        metavar="SHA256",
+        help="fail if the last receipt hash differs from this externally anchored value",
+    )
 
     replay = sub.add_parser(
         "replay", help="replay a receipt against current scheduler/policy (offline drift diff)"

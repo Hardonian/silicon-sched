@@ -292,6 +292,8 @@ def test_lease_busy_exit_3_when_lock_held(
                 "--timeout",
                 "0.05",
                 "--json",
+                "--pid",
+                str(os.getpid()),
             ],
         )
     finally:

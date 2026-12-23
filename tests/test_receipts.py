@@ -27,6 +27,7 @@ from silicon_sched.receipts import (
     build_receipt,
     compute_receipt_hash,
     compute_signature,
+    key_fingerprint,
     lease_state_hash,
     masked_topology_record,
     sign_receipt,
@@ -79,7 +80,7 @@ def test_receipt_schema_hash_and_no_raw_identifiers() -> None:
     workload = get_preset("image-gguf-safe")
     receipt = _make_receipt(topology=topology, workload=workload)
 
-    assert receipt["schema_version"] == SCHEMA_VERSION == "1.0"
+    assert receipt["schema_version"] == SCHEMA_VERSION == "1.1"
     for field in REQUIRED_FIELDS:
         assert field in receipt
     assert receipt["receipt_id"] == "rcpt-test-0001"
@@ -177,17 +178,25 @@ def test_signing_verification_and_tamper_detection() -> None:
     assert signed["signature"]["alg"] == "hmac-sha256"
     assert signed["signature"]["value"] == compute_signature(signed, TEST_KEY)
     assert TEST_KEY not in canonical_json(signed)
-    assert compute_receipt_hash(signed) == receipt["receipt_hash"]
+    assert signed["key_id"] == key_fingerprint(TEST_KEY)
+    assert signed["key_id"] != TEST_KEY
+    assert compute_receipt_hash(signed) == signed["receipt_hash"]
+    assert signed["receipt_hash"] != receipt["receipt_hash"]
 
     ok = verify_receipts([signed], key=TEST_KEY)
     assert ok.ok is True
+    assert ok.authenticated is True
     assert ok.receipts_checked == 1
     assert ok.signatures_verified == 1
-    assert ok.first_hash == receipt["receipt_hash"] == ok.last_hash
+    assert ok.first_hash == signed["receipt_hash"] == ok.last_hash
     assert ok.errors == ()
 
     unsigned = verify_receipts([receipt], key=TEST_KEY)
     assert unsigned.ok is True and unsigned.signatures_verified == 0
+    assert unsigned.authenticated is False
+    unsigned_required = verify_receipts([receipt], key=TEST_KEY, require_signature=True)
+    assert unsigned_required.ok is False
+    assert unsigned_required.authenticated is False
 
     no_key = verify_receipts([signed], key=None)
     assert no_key.ok is False
@@ -216,7 +225,7 @@ def test_signing_verification_and_tamper_detection() -> None:
 def test_verify_receipts_chain_continuity_and_schema() -> None:
     first = _make_receipt(receipt_id="rcpt-1", timestamp_utc="2026-01-01T00:00:01Z")
     second_raw = _make_receipt(receipt_id="rcpt-2", timestamp_utc="2026-01-01T00:00:02Z")
-    second = {**second_raw, "prev_receipt_hash": first["receipt_hash"]}
+    second = {**second_raw, "seq": 2, "prev_receipt_hash": first["receipt_hash"]}
     second["receipt_hash"] = compute_receipt_hash(second)
 
     chain = verify_receipts([first, second], key=None)
@@ -225,7 +234,7 @@ def test_verify_receipts_chain_continuity_and_schema() -> None:
     assert chain.first_hash == first["receipt_hash"]
     assert chain.last_hash == second["receipt_hash"]
 
-    broken_prev = {**second_raw, "prev_receipt_hash": "0" * 64}
+    broken_prev = {**second_raw, "seq": 2, "prev_receipt_hash": "0" * 64}
     broken_prev["receipt_hash"] = compute_receipt_hash(broken_prev)
     broken = verify_receipts([first, broken_prev], key=None)
     assert broken.ok is False

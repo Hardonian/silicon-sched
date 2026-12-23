@@ -1,30 +1,42 @@
-"""Crash-proof priority lease manager.
+"""File-backed GPU lease manager.
 
 Design invariants (see docs/ARCHITECTURE.md):
 
-* One JSON store, guarded by ``fcntl.flock`` on a sibling ``.lock`` file.
-* Writes are atomic: temp file in the same directory, ``fsync``, ``os.replace``.
-* Dead PIDs and expired TTLs are reaped automatically on every mutation.
+* One JSON store, guarded by ``fcntl.flock`` on a sibling ``.lock`` file opened
+  with ``O_CLOEXEC`` so forked children never inherit the lock descriptor.
+* Writes are atomic: a ``0600`` temp file in the same directory, ``fsync``,
+  ``os.replace``, then a best-effort directory ``fsync``.
+* Readers (``status``, ``active_leases``, cooldowns) take a shared lock and
+  never observe a partially written store.
+* A lease is alive only if the PID exists AND (on Linux) the boot id and
+  ``/proc/<pid>/stat`` start time match; TTLs use ``CLOCK_MONOTONIC`` on the
+  same boot so wall-clock NTP steps cannot expire or extend them.
 * **Failed-Admission Cooldown Invariant**: a failed ``acquire()`` never
-  creates, touches, extends, or truncates the cooldown file. Only an explicit
-  ``release()`` writes lifecycle markers to it.
+  creates, touches, extends, or truncates the cooldown file. Cooldowns are
+  read from it, and only an explicit ``release()`` writes lifecycle markers.
 * Leases are exclusive per GPU: acquisition reserves the full usable VRAM of
-  each selected GPU, so a concurrent caller cannot double-allocate it.
+  each selected GPU and increments a per-device fencing epoch.
+* Priority is recorded for audit only: there is no queue, wait list, or
+  preemption in this process.
 """
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
+import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from .canonical import sanitize_argv, sanitize_string, sha256_hex
 from .models import AdmissionDenied, Lease, Topology, Workload
 from .scheduler import plan_placement, reserved_by_uuid
 
@@ -33,8 +45,22 @@ DEFAULT_STATE_DIR = Path(
 )
 DEFAULT_STORE_PATH = DEFAULT_STATE_DIR / "leases.json"
 
-STORE_VERSION = 1
-COOLDOWN_VERSION = 1
+STORE_VERSION = 2
+COOLDOWN_VERSION = 2
+
+#: How long an unhealthy release cools down the affected devices.
+DEFAULT_COOLDOWN_WINDOW_S = 120.0
+#: Release reasons that create a cooldown window for the released devices.
+COOLDOWN_REASONS = frozenset(
+    {"thermal_trip", "reserve_breach", "telemetry_lost", "lease_lost", "process_tree_survived"}
+)
+#: Bounded retention: only the most recent lifecycle markers are kept.
+MAX_COOLDOWN_MARKERS = 200
+
+#: Filesystem types where ``flock`` may be local-only or unreliable.
+UNRELIABLE_LOCK_FSTYPES = frozenset(
+    {"nfs", "nfs4", "cifs", "smbfs", "sshfs", "fuse.sshfs", "fuseblk", "9p", "ceph", "afs"}
+)
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
@@ -78,6 +104,92 @@ def _new_lease_id() -> str:
     return f"lease-{uuid.uuid4().hex[:12]}"
 
 
+@lru_cache(maxsize=1)
+def current_boot_id() -> str:
+    """Kernel boot id (Linux), or ``""`` when unavailable. Cached per process."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return ""
+
+
+def pid_starttime_ticks(pid: int) -> int:
+    """Return ``/proc/<pid>/stat`` field 22 (starttime in clock ticks), or 0."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    closing = raw.rfind(")")
+    if closing < 0:
+        return 0
+    fields = raw[closing + 2 :].split()
+    if len(fields) < 20:
+        return 0
+    try:
+        return int(fields[19])
+    except ValueError:
+        return 0
+
+
+def detect_unreliable_lock_fs(path: Path) -> str | None:
+    """Return the filesystem type if ``path`` sits on an unreliable flock fs.
+
+    Uses ``/proc/self/mountinfo`` with longest-prefix matching. Returns
+    ``None`` when the filesystem is unknown or not in the denylist.
+    """
+    mountinfo = Path("/proc/self/mountinfo")
+    if not mountinfo.exists():
+        return None
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    probe_str = os.path.realpath(os.fspath(probe))
+    best_mount = ""
+    best_fs: str | None = None
+    try:
+        lines = mountinfo.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split(" - ")
+        if len(parts) != 2:
+            continue
+        left = parts[0].split()
+        right = parts[1].split()
+        if len(left) < 5 or not right:
+            continue
+        mount_point = left[4].replace("\\040", " ")
+        fs_type = right[0]
+        if (
+            probe_str == mount_point or probe_str.startswith(mount_point.rstrip("/") + "/")
+        ) and len(mount_point) >= len(best_mount):
+            best_mount = mount_point
+            best_fs = fs_type
+    if best_fs is not None and best_fs.lower() in UNRELIABLE_LOCK_FSTYPES:
+        return best_fs
+    return None
+
+
+def _command_fingerprint(command: str | Sequence[str]) -> tuple[str, str]:
+    """Return ``(sha256, sanitized_preview)`` for an argv or command string."""
+    if isinstance(command, str):
+        raw = command
+        if not raw.strip():
+            return "", ""
+        try:
+            argv = shlex.split(raw)
+        except ValueError:
+            argv = []
+    else:
+        argv = [str(token) for token in command]
+        raw = " ".join(argv)
+        if not raw.strip():
+            return "", ""
+    preview_argv = sanitize_argv(argv) if argv else []
+    preview_source = " ".join(preview_argv) if preview_argv else raw
+    return sha256_hex(raw), sanitize_string(preview_source)[:200]
+
+
 class LeaseManager:
     """Atomic, flock-protected lease store with crash recovery."""
 
@@ -85,11 +197,15 @@ class LeaseManager:
         self,
         store_path: str | Path = DEFAULT_STORE_PATH,
         *,
-        now_fn: Callable[[], float] = time.time,
+        now_fn: Callable[[], float] | None = None,
+        mono_fn: Callable[[], float] | None = None,
         is_pid_alive: Callable[[int], bool] = _pid_alive,
         audit_log: str | Path | None = None,
         cooldown_path: str | Path | None = None,
         lease_id_factory: Callable[[], str] = _new_lease_id,
+        boot_id_fn: Callable[[], str] = current_boot_id,
+        allow_unreliable_fs: bool = False,
+        cooldown_window_s: float = DEFAULT_COOLDOWN_WINDOW_S,
     ) -> None:
         self.store_path = Path(store_path)
         self.lock_path = self.store_path.with_name(self.store_path.name + ".lock")
@@ -99,44 +215,105 @@ class LeaseManager:
             else self.store_path.with_name("cooldown.json")
         )
         self.audit_log = Path(audit_log) if audit_log is not None else None
-        self._now_fn = now_fn
+        self._now_fn: Callable[[], float] = now_fn if now_fn is not None else time.time
+        # A caller that injects a wall clock (tests/demos) gets the same clock
+        # for TTL unless a separate monotonic source is supplied.
+        self._mono_fn: Callable[[], float] = (
+            mono_fn if mono_fn is not None else (now_fn if now_fn is not None else time.monotonic)
+        )
         self._is_pid_alive = is_pid_alive
         self._lease_id_factory = lease_id_factory
+        self._boot_id_fn = boot_id_fn
+        self._cooldown_window_s = max(float(cooldown_window_s), 0.0)
         self._thread_lock = _thread_lock_for(self.store_path)
+        self.lock_fs = detect_unreliable_lock_fs(self.store_path.parent)
+        if self.lock_fs is not None and not allow_unreliable_fs:
+            raise LeaseStoreError(
+                f"refusing lease store on {self.lock_fs} filesystem at {self.store_path.parent}: "
+                "flock may not provide mutual exclusion across hosts; pass "
+                "allow_unreliable_fs=True to override explicitly"
+            )
 
     # ------------------------------------------------------------------ utils
 
     def _now(self) -> float:
         return float(self._now_fn())
 
+    def _mono(self) -> float:
+        return float(self._mono_fn())
+
+    def _identity_for(self, pid: int) -> tuple[str, int]:
+        boot = self._boot_id_fn()
+        start = pid_starttime_ticks(pid) if boot else 0
+        return boot, start
+
     @contextmanager
-    def _locked(self, wait_timeout_s: float | None = None) -> Iterator[None]:
+    def _locked(
+        self, wait_timeout_s: float | None = None, *, shared: bool = False
+    ) -> Iterator[None]:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
         with self._thread_lock:
-            flags = os.O_CREAT | os.O_RDWR
+            flags = os.O_CREAT | os.O_RDWR | os.O_CLOEXEC
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            deadline = None if wait_timeout_s is None else self._mono() + max(wait_timeout_s, 0.0)
+            fd = self._open_canonical_lock(flags, mode, wait_timeout_s, deadline)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+    def _open_canonical_lock(
+        self, flags: int, mode: int, wait_timeout_s: float | None, deadline: float | None
+    ) -> int:
+        """Open and lock the lock file, retrying if its inode is replaced."""
+        for _attempt in range(5):
             fd = os.open(self.lock_path, flags, 0o600)
             try:
-                if wait_timeout_s is None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                else:
-                    deadline = self._now() + max(wait_timeout_s, 0.0)
-                    while True:
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError as exc:
-                            if self._now() >= deadline:
-                                raise LeaseBusyError(
-                                    f"lease store {self.store_path} is busy "
-                                    f"(lock not acquired within {wait_timeout_s:.1f}s)"
-                                ) from exc
-                            time.sleep(0.01)
+                self._flock_with_timeout(fd, mode, wait_timeout_s, deadline)
                 try:
-                    yield
-                finally:
+                    path_stat = os.stat(self.lock_path)
+                except FileNotFoundError:
+                    # Lock file vanished while we waited: retry so we always
+                    # hold the lock on the canonical inode.
                     fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+                    os.close(fd)
+                    continue
+                if path_stat.st_ino != os.fstat(fd).st_ino:
+                    # Another process removed/replaced the lock file; our lock
+                    # is on a dead inode and protects nothing.
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    continue
+                return fd
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+        raise LeaseBusyError(
+            f"lease store {self.store_path} lock file keeps changing inode; "
+            "refusing to proceed on an unsafe state directory"
+        )
+
+    def _flock_with_timeout(
+        self, fd: int, mode: int, wait_timeout_s: float | None, deadline: float | None
+    ) -> None:
+        if wait_timeout_s is None or deadline is None:
+            fcntl.flock(fd, mode)
+            return
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                return
+            except BlockingIOError as exc:
+                if self._mono() >= deadline:
+                    raise LeaseBusyError(
+                        f"lease store {self.store_path} is busy "
+                        f"(lock not acquired within {wait_timeout_s:.1f}s)"
+                    ) from exc
+                time.sleep(0.01)
 
     def _audit(self, event: str, **fields: Any) -> None:
         if self.audit_log is None:
@@ -150,19 +327,19 @@ class LeaseManager:
     def _atomic_write_json(path: Path, payload: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         try:
-            with temp_path.open("w", encoding="utf-8") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2, sort_keys=True)
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.chmod(temp_path, 0o600)
             os.replace(temp_path, path)
         except BaseException:
             temp_path.unlink(missing_ok=True)
             raise
         try:
-            dir_fd = os.open(path.parent, os.O_RDONLY)
+            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_CLOEXEC)
         except OSError:
             return
         try:
@@ -172,23 +349,45 @@ class LeaseManager:
         finally:
             os.close(dir_fd)
 
-    def _read_store_unlocked(self) -> list[Lease]:
+    def _read_store_doc_unlocked(self) -> tuple[list[Lease], dict[str, int]]:
         if not self.store_path.exists():
-            return []
+            return [], {}
         try:
             raw = self.store_path.read_text(encoding="utf-8")
         except OSError as exc:
             raise LeaseStoreError(f"cannot read lease store {self.store_path}: {exc}") from exc
         if not raw.strip():
-            return []
+            return [], {}
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise LeaseStoreError(f"corrupt lease store {self.store_path}: {exc}") from exc
-        if isinstance(data, dict) and isinstance(data.get("leases"), list):
-            raw_leases = data["leases"]
-        elif isinstance(data, list):
+        fences: dict[str, int] = {}
+        if isinstance(data, list):
             raw_leases = data
+        elif isinstance(data, dict) and isinstance(data.get("leases"), list):
+            version = data.get("version", 1)
+            if version not in (1, STORE_VERSION):
+                raise LeaseStoreError(
+                    f"corrupt lease store {self.store_path}: unsupported version {version!r}"
+                )
+            raw_leases = data["leases"]
+            raw_fences = data.get("fencing_epochs", {})
+            if not isinstance(raw_fences, Mapping):
+                raise LeaseStoreError(
+                    f"corrupt lease store {self.store_path}: fencing_epochs must be an object"
+                )
+            for key, value in raw_fences.items():
+                if (
+                    not isinstance(key, str)
+                    or isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or value < 0
+                ):
+                    raise LeaseStoreError(
+                        f"corrupt lease store {self.store_path}: invalid fencing epoch {key!r}"
+                    )
+                fences[key] = value
         else:
             raise LeaseStoreError(
                 f"corrupt lease store {self.store_path}: expected an object with a 'leases' list"
@@ -205,25 +404,50 @@ class LeaseManager:
                 raise LeaseStoreError(
                     f"corrupt lease store {self.store_path}: lease #{index}: {exc}"
                 ) from exc
-        return leases
+        return leases, fences
 
-    def _write_store_unlocked(self, leases: list[Lease]) -> None:
+    def _write_store_unlocked(self, leases: list[Lease], fences: Mapping[str, int]) -> None:
         self._atomic_write_json(
             self.store_path,
-            {"version": STORE_VERSION, "leases": [lease.to_dict() for lease in leases]},
+            {
+                "version": STORE_VERSION,
+                "leases": [lease.to_dict() for lease in leases],
+                "fencing_epochs": dict(sorted(fences.items())),
+            },
         )
+
+    def _lease_reasons(
+        self, lease: Lease, now_wall: float, now_mono: float, boot_id: str
+    ) -> list[str]:
+        reasons: list[str] = []
+        if not self._is_pid_alive(lease.pid):
+            reasons.append("dead_pid")
+        elif lease.boot_id and boot_id and lease.boot_id == boot_id and lease.pid_starttime:
+            actual_start = pid_starttime_ticks(lease.pid)
+            if actual_start and actual_start != lease.pid_starttime:
+                reasons.append("pid_reused")
+        boot_mismatch = bool(lease.boot_id and boot_id and lease.boot_id != boot_id)
+        if boot_mismatch:
+            reasons.append("boot_mismatch")
+        if lease.expires_at_mono is not None and lease.boot_id == boot_id and boot_id:
+            if now_mono > lease.expires_at_mono:
+                reasons.append("ttl_expired")
+        elif boot_mismatch:
+            # Monotonic expiry belongs to the old boot; the lease is stale.
+            pass
+        elif now_wall > lease.expires_at:
+            reasons.append("ttl_expired")
+        return reasons
 
     def _classify(
         self, leases: list[Lease], now: float
     ) -> tuple[list[Lease], list[tuple[Lease, list[str]]]]:
+        mono = self._mono()
+        boot = self._boot_id_fn()
         active: list[Lease] = []
         stale: list[tuple[Lease, list[str]]] = []
         for lease in leases:
-            reasons: list[str] = []
-            if not self._is_pid_alive(lease.pid):
-                reasons.append("dead_pid")
-            if now > lease.expires_at:
-                reasons.append("ttl_expired")
+            reasons = self._lease_reasons(lease, now, mono, boot)
             if reasons:
                 stale.append((lease, reasons))
             else:
@@ -248,6 +472,38 @@ class LeaseManager:
                 markers.append(entry)
         return markers
 
+    def _active_cooldown_uuids_unlocked(self, now: float) -> list[str]:
+        try:
+            markers = self._cooldown_markers()
+        except LeaseStoreError:
+            return []
+        hot: set[str] = set()
+        for marker in markers:
+            until = marker.get("cooldown_until")
+            uuids = marker.get("uuids")
+            if not isinstance(until, int | float) or isinstance(until, bool) or until <= now:
+                continue
+            if isinstance(uuids, list):
+                hot.update(str(item) for item in uuids if isinstance(item, str))
+        return sorted(hot)
+
+    def _cooldowns_unlocked(self, now: float) -> dict[str, float]:
+        try:
+            markers = self._cooldown_markers()
+        except LeaseStoreError:
+            return {}
+        until_by_uuid: dict[str, float] = {}
+        for marker in markers:
+            until = marker.get("cooldown_until")
+            uuids = marker.get("uuids")
+            if not isinstance(until, int | float) or isinstance(until, bool) or until <= now:
+                continue
+            if isinstance(uuids, list):
+                for item in uuids:
+                    if isinstance(item, str):
+                        until_by_uuid[item] = max(until_by_uuid.get(item, 0.0), float(until))
+        return until_by_uuid
+
     def _record_lifecycle_marker(
         self, lease: Lease, *, reason: str, healthy: bool, now: float
     ) -> None:
@@ -258,6 +514,9 @@ class LeaseManager:
             backup = self.cooldown_path.with_name(f"{self.cooldown_path.name}.corrupt.{int(now)}")
             os.replace(self.cooldown_path, backup)
             markers = []
+        cooldown_until: float | None = None
+        if not healthy and reason in COOLDOWN_REASONS and self._cooldown_window_s > 0:
+            cooldown_until = now + self._cooldown_window_s
         markers.append(
             {
                 "ts": now,
@@ -266,8 +525,10 @@ class LeaseManager:
                 "uuids": list(lease.uuids),
                 "reason": reason,
                 "healthy": healthy,
+                "cooldown_until": cooldown_until,
             }
         )
+        markers = markers[-MAX_COOLDOWN_MARKERS:]
         self._atomic_write_json(
             self.cooldown_path, {"version": COOLDOWN_VERSION, "markers": markers}
         )
@@ -275,8 +536,9 @@ class LeaseManager:
     # ------------------------------------------------------------- read-only
 
     def status(self) -> dict[str, Any]:
-        """Snapshot of the store with per-lease state (read-only, no mutation)."""
-        raw_leases = self._read_store_unlocked()
+        """Snapshot of the store with per-lease state (shared lock, no mutation)."""
+        with self._locked(shared=True):
+            raw_leases, fences = self._read_store_doc_unlocked()
         now = self._now()
         active, stale = self._classify(raw_leases, now)
         stale_reasons = {lease.lease_id: reasons for lease, reasons in stale}
@@ -294,14 +556,32 @@ class LeaseManager:
             "total": len(raw_leases),
             "active_count": len(active),
             "stale_count": len(stale),
+            "fencing_epochs": dict(sorted(fences.items())),
             "leases": leases_payload,
         }
 
     def active_leases(self) -> list[Lease]:
         """Currently active (non-stale) leases without mutating the store."""
-        leases = self._read_store_unlocked()
+        with self._locked(shared=True):
+            leases, _fences = self._read_store_doc_unlocked()
         active, _stale = self._classify(leases, self._now())
         return active
+
+    def active_cooldown_uuids(self) -> list[str]:
+        """UUIDs currently inside a post-failure cooldown window (read-only)."""
+        now = self._now()
+        if not self.cooldown_path.exists():
+            return []
+        with self._locked(shared=True):
+            return self._active_cooldown_uuids_unlocked(now)
+
+    def cooldown_until(self) -> dict[str, float]:
+        """Map of UUID -> wall-clock cooldown expiry for active cooldowns."""
+        now = self._now()
+        if not self.cooldown_path.exists():
+            return {}
+        with self._locked(shared=True):
+            return self._cooldowns_unlocked(now)
 
     # ------------------------------------------------------------- mutations
 
@@ -310,26 +590,31 @@ class LeaseManager:
         workload: Workload,
         topology: Topology,
         *,
-        command: str = "",
+        command: str | Sequence[str] = "",
         wait_timeout_s: float | None = None,
+        pid: int | None = None,
     ) -> Lease | AdmissionDenied:
         """Try to place ``workload`` and record an exclusive lease if it fits.
 
         Failed admission returns :class:`AdmissionDenied` and NEVER touches the
         cooldown file (Failed-Admission Cooldown Invariant). ``wait_timeout_s``
         bounds how long to wait for the store lock (raises ``LeaseBusyError``
-        on timeout); ``None`` blocks indefinitely.
+        on timeout); ``None`` blocks indefinitely. ``pid`` defaults to the
+        current process; external callers must pass the PID that will own the
+        work (a short-lived CLI process cannot hold a lease).
         """
         with self._locked(wait_timeout_s=wait_timeout_s):
             now = self._now()
-            leases = self._read_store_unlocked()
+            mono = self._mono()
+            leases, fences = self._read_store_doc_unlocked()
             active, stale = self._classify(leases, now)
             if stale:
-                self._write_store_unlocked(active)
+                self._write_store_unlocked(active, fences)
                 for lease, reasons in stale:
                     self._audit("reap", lease_id=lease.lease_id, reasons=reasons)
 
-            receipt = plan_placement(topology, workload, active)
+            cooldown_uuids = self._active_cooldown_uuids_unlocked(now)
+            receipt = plan_placement(topology, workload, active, cooldown_uuids=cooldown_uuids)
             if not receipt.ok:
                 # Failed-Admission Cooldown Invariant: only the audit log may be
                 # touched here. cooldown_path is deliberately untouched.
@@ -360,17 +645,33 @@ class LeaseManager:
                 gpu = gpus_by_uuid[uuid_str]
                 remaining = gpu.vram_free_mib - reserved.get(uuid_str, 0) - gpu.reserve_mib
                 allocations[uuid_str] = max(remaining, 1)
+
+            fence_epochs = dict(fences)
+            max_epoch = 0
+            for uuid_str in receipt.selected_uuids:
+                epoch = fence_epochs.get(uuid_str, 0) + 1
+                fence_epochs[uuid_str] = epoch
+                max_epoch = max(max_epoch, epoch)
+
+            owner_pid = int(pid) if pid is not None else os.getpid()
+            boot_id, starttime = self._identity_for(owner_pid)
+            command_hash, command_preview = _command_fingerprint(command)
             lease = Lease(
                 lease_id=self._lease_id_factory(),
                 workload_id=workload.id,
                 priority=workload.priority,
                 uuid_allocations=allocations,
-                pid=os.getpid(),
+                pid=owner_pid,
                 started_at=now,
                 ttl_s=workload.ttl_s,
-                command=command,
+                command_hash=command_hash,
+                command_preview=command_preview,
+                boot_id=boot_id,
+                pid_starttime=starttime,
+                expires_at_mono=mono + float(workload.ttl_s),
+                fencing_epoch=max_epoch,
             )
-            self._write_store_unlocked([*active, lease])
+            self._write_store_unlocked([*active, lease], fence_epochs)
             self._audit(
                 "acquire",
                 lease_id=lease.lease_id,
@@ -378,17 +679,19 @@ class LeaseManager:
                 priority=workload.priority,
                 uuids=list(lease.uuids),
                 allocations=allocations,
+                fencing_epoch=lease.fencing_epoch,
             )
             return lease
 
     def renew(self, lease_id: str) -> bool:
-        """Heartbeat: reset the lease's start time so a live job never expires."""
+        """Heartbeat: refresh TTL (monotonic) for a lease that is still active."""
         with self._locked():
             now = self._now()
-            leases = self._read_store_unlocked()
+            mono = self._mono()
+            leases, fences = self._read_store_doc_unlocked()
             active, stale = self._classify(leases, now)
             if stale:
-                self._write_store_unlocked(active)
+                self._write_store_unlocked(active, fences)
                 for lease, reasons in stale:
                     self._audit("reap", lease_id=lease.lease_id, reasons=reasons)
             renewed: list[Lease] = []
@@ -405,14 +708,19 @@ class LeaseManager:
                             pid=lease.pid,
                             started_at=now,
                             ttl_s=lease.ttl_s,
-                            command=lease.command,
+                            command_hash=lease.command_hash,
+                            command_preview=lease.command_preview,
+                            boot_id=lease.boot_id or self._boot_id_fn(),
+                            pid_starttime=lease.pid_starttime or pid_starttime_ticks(lease.pid),
+                            expires_at_mono=mono + float(lease.ttl_s),
+                            fencing_epoch=lease.fencing_epoch,
                         )
                     )
                 else:
                     renewed.append(lease)
             if not found:
                 return False
-            self._write_store_unlocked(renewed)
+            self._write_store_unlocked(renewed, fences)
             self._audit("renew", lease_id=lease_id, started_at=now)
             return True
 
@@ -420,12 +728,12 @@ class LeaseManager:
         """Explicitly release a lease and emit a lifecycle marker (cooldown file)."""
         with self._locked():
             now = self._now()
-            leases = self._read_store_unlocked()
+            leases, fences = self._read_store_doc_unlocked()
             target = next((lease for lease in leases if lease.lease_id == lease_id), None)
             if target is None:
                 return False
             remaining = [lease for lease in leases if lease.lease_id != lease_id]
-            self._write_store_unlocked(remaining)
+            self._write_store_unlocked(remaining, fences)
             self._record_lifecycle_marker(target, reason=reason, healthy=healthy, now=now)
             self._audit(
                 "release",
@@ -438,14 +746,14 @@ class LeaseManager:
             return True
 
     def reap(self) -> list[dict[str, Any]]:
-        """Remove dead-PID and TTL-expired leases; return what was reaped."""
+        """Remove dead-PID, reused-PID, boot-mismatched and TTL-expired leases."""
         with self._locked():
             now = self._now()
-            leases = self._read_store_unlocked()
+            leases, fences = self._read_store_doc_unlocked()
             active, stale = self._classify(leases, now)
             if not stale:
                 return []
-            self._write_store_unlocked(active)
+            self._write_store_unlocked(active, fences)
             reaped: list[dict[str, Any]] = []
             for lease, reasons in stale:
                 self._audit("reap", lease_id=lease.lease_id, reasons=reasons)
@@ -464,7 +772,7 @@ class LeaseManager:
     def _lock_held(self) -> bool:
         if not self.lock_path.exists():
             return False
-        fd = os.open(self.lock_path, os.O_RDWR)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CLOEXEC)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -481,7 +789,7 @@ class LeaseManager:
         leases: list[Lease] = []
         if self.store_path.exists():
             try:
-                leases = self._read_store_unlocked()
+                leases, _fences = self._read_store_doc_unlocked()
             except LeaseStoreError as exc:
                 corrupt = True
                 issues.append({"code": "corrupt_store", "detail": str(exc)})
@@ -508,6 +816,13 @@ class LeaseManager:
                 self._cooldown_markers()
             except LeaseStoreError as exc:
                 issues.append({"code": "corrupt_cooldown", "detail": str(exc)})
+        if self.lock_fs is not None:
+            issues.append(
+                {
+                    "code": "unreliable_lock_fs",
+                    "detail": f"lease store is on {self.lock_fs}; flock may not be cross-host safe",
+                }
+            )
         return {
             "issues": issues,
             "leases": leases,
@@ -530,7 +845,7 @@ class LeaseManager:
                 with self._locked():
                     backup = self.store_path.with_name(f"{self.store_path.name}.corrupt.{int(now)}")
                     os.replace(self.store_path, backup)
-                    self._write_store_unlocked([])
+                    self._write_store_unlocked([], {})
                 fixed.append(f"quarantined corrupt store to {backup.name}")
                 scan = self._scan(now)
             if scan["stale"]:
@@ -564,6 +879,7 @@ class LeaseManager:
             "active_leases": len(scan["active"]),
             "stale_leases": len(scan["stale"]),
             "lock_held": self._lock_held(),
+            "lock_fs": self.lock_fs,
             "fixed": fixed,
             "issues": scan["issues"],
         }

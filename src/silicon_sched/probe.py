@@ -11,10 +11,12 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,67 @@ PROBE_TIMEOUT_S = 5.0
 
 class ProbeError(RuntimeError):
     """Raised when live probing or structured loading fails (safe to show a user)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeOutcome:
+    """Structured live-probe result: distinguishes "no GPU" from "probe failed"."""
+
+    topology: Topology | None
+    errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.topology is not None
+
+    @property
+    def degraded(self) -> bool:
+        return bool(self.errors) and self.topology is not None
+
+
+def _run_with_hard_timeout(
+    args: list[str], timeout_s: float | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess in a daemon thread and join with a hard deadline.
+
+    ``subprocess.run(timeout=...)`` cannot protect against a child stuck in
+    uninterruptible D-state (``SIGKILL`` is pending and ``wait()`` blocks). The
+    watcher thread is abandoned on timeout so callers (notably the supervised
+    runner poll loop) can never be wedged by a hung ``nvidia-smi``.
+    """
+    effective_timeout = PROBE_TIMEOUT_S if timeout_s is None else timeout_s
+    outcome: dict[str, Any] = {}
+
+    def _target() -> None:
+        try:
+            outcome["result"] = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                timeout=effective_timeout,
+                check=False,
+                shell=False,
+            )
+        except BaseException as exc:  # re-raised on the caller thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_target, name=f"probe-{args[0]}", daemon=True)
+    worker.start()
+    worker.join(effective_timeout + 0.5)
+    if worker.is_alive():
+        raise ProbeError(f"{args[0]} timed out after {effective_timeout:.0f}s (hard timeout)")
+    error = outcome.get("error")
+    if error is not None:
+        if isinstance(error, FileNotFoundError):
+            raise ProbeError(f"{args[0]} not found on PATH")
+        if isinstance(error, subprocess.TimeoutExpired):
+            raise ProbeError(f"{args[0]} timed out after {effective_timeout:.0f}s")
+        raise ProbeError(f"{args[0]} failed to run: {error}")
+    result = outcome.get("result")
+    if not isinstance(result, subprocess.CompletedProcess):
+        raise ProbeError(f"{args[0]} produced no result")
+    return result
 
 
 def _to_float(token: str, default: float = 0.0) -> float:
@@ -138,21 +201,14 @@ def run_nvidia_smi() -> str:
         "--format=csv,noheader,nounits",
     ]
     try:
-        result = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=PROBE_TIMEOUT_S,
-            check=False,
-            shell=False,
-        )
-    except FileNotFoundError as exc:
-        raise ProbeError(
-            "nvidia-smi not found on PATH; no NVIDIA tooling available "
-            "(use --topology FILE or --mock FILE for dry runs)"
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ProbeError(f"nvidia-smi timed out after {PROBE_TIMEOUT_S:.0f}s") from exc
+        result = _run_with_hard_timeout(args)
+    except ProbeError as exc:
+        if "not found on PATH" in str(exc):
+            raise ProbeError(
+                "nvidia-smi not found on PATH; no NVIDIA tooling available "
+                "(use --topology FILE or --mock FILE for dry runs)"
+            ) from exc
+        raise
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip().splitlines()
         message = detail[0][:200] if detail else "no output"
@@ -162,19 +218,7 @@ def run_nvidia_smi() -> str:
 
 def _run_optional_tool(args: list[str]) -> str:
     """Run a read-only vendor tool; raises ProbeError if missing/failed/timed out."""
-    try:
-        result = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            timeout=PROBE_TIMEOUT_S,
-            check=False,
-            shell=False,
-        )
-    except FileNotFoundError as exc:
-        raise ProbeError(f"{args[0]} not found on PATH") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ProbeError(f"{args[0]} timed out after {PROBE_TIMEOUT_S:.0f}s") from exc
+    result = _run_with_hard_timeout(args)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip().splitlines()
         message = detail[0][:200] if detail else "no output"
@@ -204,12 +248,17 @@ def _bytes_to_mib(token: str) -> int:
 # --------------------------------------------------------------------------
 
 
+def probe_nvidia_detailed() -> tuple[list[GPUDevice], list[str]]:
+    """NVIDIA probe returning ``(gpus, errors)`` instead of swallowing failures."""
+    try:
+        return parse_nvidia_smi(run_nvidia_smi()), []
+    except (ProbeError, ValueError, OSError) as exc:
+        return [], [f"nvidia probe failed: {exc}"]
+
+
 def probe_nvidia() -> list[GPUDevice]:
     """Graceful NVIDIA probe: returns [] when nvidia-smi is absent or fails."""
-    try:
-        return parse_nvidia_smi(run_nvidia_smi())
-    except (ProbeError, ValueError, OSError):
-        return []
+    return probe_nvidia_detailed()[0]
 
 
 # --------------------------------------------------------------------------
@@ -307,12 +356,16 @@ def parse_rocm_smi(output: str) -> list[GPUDevice]:
     return gpus
 
 
+def probe_amd_detailed() -> tuple[list[GPUDevice], list[str]]:
+    try:
+        return parse_rocm_smi(run_rocm_smi()), []
+    except (ProbeError, ValueError, OSError) as exc:
+        return [], [f"amd probe failed: {exc}"]
+
+
 def probe_amd() -> list[GPUDevice]:
     """Graceful AMD probe: returns [] when rocm-smi is absent or fails."""
-    try:
-        return parse_rocm_smi(run_rocm_smi())
-    except (ProbeError, ValueError, OSError):
-        return []
+    return probe_amd_detailed()[0]
 
 
 # --------------------------------------------------------------------------
@@ -393,12 +446,16 @@ def parse_xpu_smi(output: str) -> list[GPUDevice]:
     return gpus
 
 
+def probe_intel_detailed() -> tuple[list[GPUDevice], list[str]]:
+    try:
+        return parse_xpu_smi(run_xpu_smi()), []
+    except (ProbeError, ValueError, OSError) as exc:
+        return [], [f"intel probe failed: {exc}"]
+
+
 def probe_intel() -> list[GPUDevice]:
     """Graceful Intel probe: returns [] when xpu-smi is absent or fails."""
-    try:
-        return parse_xpu_smi(run_xpu_smi())
-    except (ProbeError, ValueError, OSError):
-        return []
+    return probe_intel_detailed()[0]
 
 
 # --------------------------------------------------------------------------
@@ -416,8 +473,19 @@ def parse_apple_chip(name: str) -> str:
     return f"m{match.group(1)}"
 
 
+#: Conservative fraction of unified memory treated as usable for a model: the
+#: OS, window server and wired GPU allocations need real headroom and the
+#: "free" number is not observable the way dedicated VRAM is.
+APPLE_USABLE_FRACTION = 0.75
+
+
 def build_apple_gpu(brand: str, memsize_bytes: int) -> GPUDevice:
-    """Build one unified-memory Apple GPU from brand + ``hw.memsize``."""
+    """Build one unified-memory Apple GPU from brand + ``hw.memsize``.
+
+    Reports a conservative *estimate* (75% of physical memory) and flags
+    ``memory_model="unified_estimated"``; a single-shot probe cannot observe
+    current unified-memory pressure.
+    """
     chip = parse_apple_chip(brand)
     capability = capability_for(chip, "apple")
     total_mib = round(memsize_bytes / (1024 * 1024))
@@ -425,6 +493,7 @@ def build_apple_gpu(brand: str, memsize_bytes: int) -> GPUDevice:
         raise ProbeError("Apple unified memory size must be > 0")
     tier = capability.bandwidth_tier if capability is not None else "unknown"
     reserve_mib = min(4096, max(total_mib // 8, 256))
+    usable_mib = max(round(total_mib * APPLE_USABLE_FRACTION), reserve_mib + 1)
     return GPUDevice(
         uuid=f"apple-{chip}-unified",
         pci_bus_id="unified",
@@ -432,13 +501,14 @@ def build_apple_gpu(brand: str, memsize_bytes: int) -> GPUDevice:
         vendor="apple",
         compute_cap=chip,
         vram_total_mib=total_mib,
-        vram_free_mib=total_mib,
+        vram_free_mib=min(usable_mib, total_mib),
         reserve_mib=reserve_mib,
         temp_c=50.0,
         temp_limit_c=100.0,
         bandwidth_gbs=tier_bandwidth_gbs(tier),
         mem_type="unified",
         throttle_reasons="0x0",
+        memory_model="unified_estimated",
     )
 
 
@@ -468,12 +538,11 @@ def run_sysctl(name: str) -> str:
     return _run_optional_tool(["sysctl", "-n", name]).strip()
 
 
-def probe_apple() -> list[GPUDevice]:
-    """Graceful Apple Silicon probe: returns [] on non-Apple hosts or failure."""
+def probe_apple_detailed() -> tuple[list[GPUDevice], list[str]]:
     try:
         memsize = int(run_sysctl("hw.memsize"))
-    except (ProbeError, ValueError, OSError):
-        return []
+    except (ProbeError, ValueError, OSError) as exc:
+        return [], [f"apple probe failed: {exc}"]
     brand = ""
     try:
         brand = run_sysctl("machdep.cpu.brand_string")
@@ -491,9 +560,14 @@ def probe_apple() -> list[GPUDevice]:
     if not brand:
         brand = "Apple Silicon GPU"
     try:
-        return [build_apple_gpu(brand, memsize)]
-    except ProbeError:
-        return []
+        return [build_apple_gpu(brand, memsize)], []
+    except ProbeError as exc:
+        return [], [f"apple probe failed: {exc}"]
+
+
+def probe_apple() -> list[GPUDevice]:
+    """Graceful Apple Silicon probe: returns [] on non-Apple hosts or failure."""
+    return probe_apple_detailed()[0]
 
 
 def parse_meminfo(text: str) -> tuple[float, float]:
@@ -561,15 +635,8 @@ def probe_host() -> HostCPU:
             mem_total = round(total_bytes / (1024**3), 2)
     lscpu_result: subprocess.CompletedProcess[str] | None = None
     try:
-        lscpu_result = subprocess.run(
-            ["lscpu"],
-            capture_output=True,
-            text=True,
-            timeout=PROBE_TIMEOUT_S,
-            check=False,
-            shell=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+        lscpu_result = _run_with_hard_timeout(["lscpu"])
+    except ProbeError:
         lscpu_result = None
     if lscpu_result is not None and lscpu_result.returncode == 0 and lscpu_result.stdout.strip():
         host = parse_lscpu(lscpu_result.stdout)
@@ -609,7 +676,8 @@ def probe_live() -> Topology:
 
     Each vendor probe is optional and graceful (returns ``[]`` when its tool
     is missing or fails). Raises :class:`ProbeError` only when *no* GPU is
-    detected by any vendor tool.
+    detected by any vendor tool. Use :func:`probe_live_outcome` when probe
+    failures must be distinguished from a machine with no GPUs.
     """
     gpus: list[GPUDevice] = []
     for vendor_probe in (probe_nvidia, probe_amd, probe_intel, probe_apple):
@@ -623,6 +691,59 @@ def probe_live() -> Topology:
         p2p_matrix=detect_p2p_matrix([gpu.uuid for gpu in gpus]),
         timestamp=_utc_now(),
     )
+
+
+def probe_live_outcome() -> ProbeOutcome:
+    """Structured live probe: failures/timeouts are reported, never swallowed.
+
+    Vendor tools that are not installed are skipped (not an error). A tool
+    that is present but fails, times out, or returns unparseable output adds
+    an entry to ``errors``. A machine with no detectable GPU yields
+    ``topology=None`` plus an explanatory error.
+    """
+    gpus: list[GPUDevice] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    tool_probes: tuple[tuple[str, Callable[[], tuple[list[GPUDevice], list[str]]]], ...] = (
+        ("nvidia-smi", probe_nvidia_detailed),
+        ("rocm-smi", probe_amd_detailed),
+        ("xpu-smi", probe_intel_detailed),
+    )
+    for tool, probe in tool_probes:
+        if shutil.which(tool) is None:
+            continue
+        found, probe_errors = probe()
+        gpus.extend(found)
+        errors.extend(probe_errors)
+    if sys.platform == "darwin":
+        found, probe_errors = probe_apple_detailed()
+        gpus.extend(found)
+        errors.extend(probe_errors)
+    if not gpus:
+        message = "no GPU detected via nvidia-smi, rocm-smi, xpu-smi, or Apple sysctl"
+        if errors:
+            message = f"{message}; probe errors: {' | '.join(errors)}"
+        return ProbeOutcome(topology=None, errors=tuple([*errors, message]), warnings=())
+    for gpu in gpus:
+        if gpu.vendor == "nvidia" and not reference_gpu_spec(gpu.name).known:
+            warnings.append(
+                f"unknown_capability: no reference spec for {gpu.name!r}; "
+                "bandwidth and temperature-limit scoring use conservative defaults"
+            )
+        if gpu.memory_model == "unified_estimated":
+            warnings.append(
+                f"{gpu.name}: unified memory reported as a conservative "
+                f"{int(APPLE_USABLE_FRACTION * 100)}% headroom estimate "
+                "(memory_model=unified_estimated), not observed free memory"
+            )
+    host = probe_host()
+    topology = Topology(
+        gpus=tuple(gpus),
+        host=host,
+        p2p_matrix=detect_p2p_matrix([gpu.uuid for gpu in gpus]),
+        timestamp=_utc_now(),
+    )
+    return ProbeOutcome(topology=topology, errors=tuple(errors), warnings=tuple(warnings))
 
 
 def load_structured(path: str | Path) -> Any:
