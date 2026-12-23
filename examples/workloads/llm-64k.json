@@ -1,0 +1,15 @@
+{
+  "id": "llm-64k-demo",
+  "kind": "llm",
+  "priority": "interactive",
+  "vram_required_mib": 12000,
+  "requires_dtypes": ["fp16"],
+  "requires_flash_attn": false,
+  "allow_multi_gpu": true,
+  "allow_cpu_offload": false,
+  "preferred_mem_class": "hbm",
+  "max_temp_c": 85.0,
+  "kv_cache_ram_gb": 24.0,
+  "ttl_s": 3600,
+  "tags": ["64k-context"]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "image-gguf-demo",
+  "kind": "image",
+  "priority": "image_burst",
+  "vram_required_mib": 9000,
+  "requires_dtypes": ["fp16"],
+  "requires_flash_attn": false,
+  "allow_multi_gpu": false,
+  "allow_cpu_offload": false,
+  "preferred_mem_class": "",
+  "max_temp_c": 80.0,
+  "kv_cache_ram_gb": 0.0,
+  "ttl_s": 900,
+  "tags": ["comfyui", "sdxl"]
+}

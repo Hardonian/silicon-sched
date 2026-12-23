@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local scheduler state (never commit live host state)
+*.lock
+leases.json
+cooldown.json
+audit.jsonl
+.state/
+scratch/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use silicon-sched in research or products, please cite it as below."
+type: software
+title: "silicon-sched: capability-aware, thermal-slope-aware, crash-proof GPU scheduler"
+abstract: >-
+  silicon-sched is a deterministic placement, capability, thermal, and lease
+  scheduler for heterogeneous local multi-GPU AI rigs with large host RAM. It
+  enforces hard dtype and architecture compatibility, projects thermal limits
+  from temperature slopes, scores GPUs with transparent weights, arbitrates
+  exclusive GPU leases across processes with crash-safe reaping, and supervises
+  workload processes with telemetry-driven termination.
+authors:
+  - family-names: Hardie
+    given-names: Scott
+version: 0.1.0
+date-released: "2026-12-23"
+license: MIT
+keywords:
+  - gpu-scheduler
+  - vram-management
+  - local-llm
+  - llama.cpp
+  - ollama
+  - comfyui
+  - heterogeneous-gpu
+  - thermal-management

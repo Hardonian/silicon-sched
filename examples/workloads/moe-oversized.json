@@ -1,0 +1,15 @@
+{
+  "id": "moe-oversized-demo",
+  "kind": "moe_hybrid",
+  "priority": "background",
+  "vram_required_mib": 90000,
+  "requires_dtypes": ["fp16"],
+  "requires_flash_attn": false,
+  "allow_multi_gpu": true,
+  "allow_cpu_offload": true,
+  "preferred_mem_class": "",
+  "max_temp_c": 80.0,
+  "kv_cache_ram_gb": 8.0,
+  "ttl_s": 7200,
+  "tags": ["moe", "ram-offload"]
+}

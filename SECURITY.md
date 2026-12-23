@@ -1,0 +1,61 @@
+# Security Policy
+
+## Supported versions
+
+| Version | Supported |
+| --- | --- |
+| `0.1.x` | Yes (current) |
+
+## Reporting a vulnerability
+
+Please **do not** open a public issue for security problems. Use GitHub's
+private vulnerability reporting ("Report a vulnerability" in the Security tab
+of the repository) so a fix can ship before details are public.
+
+Include: affected version, a minimal reproducer, and the impact you observed.
+You can expect an acknowledgement within a few days.
+
+## Scope and threat model
+
+silicon-sched is a **local, single-host coordination utility**. It is not a
+security boundary between mutually hostile local users and it is not designed
+for exposure to untrusted networks.
+
+Security-relevant properties that are in scope and tested:
+
+- **Loopback-only HTTP API.** `silicon-sched serve` binds `127.0.0.1` by
+  default and refuses any non-loopback host unless `--allow-non-loopback` /
+  `allow_non_loopback=True` is passed explicitly.
+- **No command execution over HTTP.** `POST /plan` accepts only a workload JSON
+  document; unknown fields (including anything resembling a command) are
+  rejected with `400`, and there is no code path from HTTP input to process
+  spawn.
+- **No shell interpolation.** The probe invokes `nvidia-smi` and `lscpu` by
+  argument list with `shell=False` and a 5-second timeout. The supervised
+  runner spawns commands by argument list, never through a shell.
+- **Bounded request bodies.** The HTTP API reads at most 1 MiB per request.
+- **Owner-only state files.** Lease store, cooldown file, and lock file are
+  written with mode `0600` on POSIX systems, and store writes are atomic
+  (temp file + `fsync` + `os.replace`).
+- **No telemetry.** silicon-sched makes no network calls of its own and
+  collects no analytics.
+
+Out of scope:
+
+- A local user who can write the lease store can forge or delete leases.
+  Protect the state directory with normal filesystem permissions.
+- The HTTP API has no authentication. Do not bind it to a non-loopback
+  interface on an untrusted network; the explicit flag exists for trusted
+  setups only.
+- Denial of service by a local user filling the state directory or holding the
+  lock file indefinitely.
+- GPUs and drivers themselves.
+
+## Hardening recommendations
+
+- Keep the default loopback bind; use an SSH tunnel or a local reverse proxy
+  with authentication if you need remote access.
+- Point `--store` (or `SILICON_SCHED_STATE_DIR`) at a directory only your
+  account can write.
+- Run `silicon-sched doctor` periodically (or before maintenance) to catch
+  stale leases and orphan temp files.

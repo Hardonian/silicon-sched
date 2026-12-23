@@ -1,0 +1,15 @@
+{
+  "id": "fp8-llm-demo",
+  "kind": "llm",
+  "priority": "interactive",
+  "vram_required_mib": 13000,
+  "requires_dtypes": ["fp8"],
+  "requires_flash_attn": true,
+  "allow_multi_gpu": false,
+  "allow_cpu_offload": false,
+  "preferred_mem_class": "hbm",
+  "max_temp_c": 85.0,
+  "kv_cache_ram_gb": 0.0,
+  "ttl_s": 1800,
+  "tags": ["demo", "fp8"]
+}
