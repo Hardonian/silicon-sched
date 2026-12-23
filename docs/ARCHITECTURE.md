@@ -295,3 +295,66 @@ admission still never touches the cooldown file.
   `v{__version__}`, builds, checksums, runs the install smoke test, and
   uploads artifacts with pinned actions, `contents: read`, concurrency, and a
   15-minute timeout.
+
+## v0.4 extensions
+
+### Policy kernel (`canonical.py`, `policy.py`)
+
+- `load_policy(path)` parses TOML via `tomllib`; requires `version = 1` and
+  explicit `privacy_tier`; rejects unknown keys, bad types, non-positive
+  limits, empty/overlapping precision lists, traversal in roots, and non-int
+  thresholds (`PolicyError` → CLI exit 4).
+- `evaluate_policy(policy, topology, workload, receipt, engine=...,
+  model_path=..., endpoint_host=..., argv=..., base_dir=...)` returns
+  `PolicyDecision(allowed, violations, policy_hash)`. Violations sorted by
+  `(rule, device_alias, message)`. Rules: `privacy_tier`, `allowed_model_roots`,
+  `denied_precisions` / `allowed_precisions`, `max_temp_c`,
+  `max_projected_temp_c`, `require_flash_attn_for_ctx_over`,
+  `allow_host_ram_offload` / `max_host_ram_offload_gib`, `deny_by_default`.
+- `check_model_path` rejects URLs, NUL, `..` components, and resolves symlinks
+  with `Path.resolve(strict=False)` before the `is_relative_to(root)` prefix
+  check. `find_remote_references(argv)` flags host flags (`--host`, `--base-url`,
+  ...) and remote URL schemes with non-loopback hosts.
+- `policy_hash = sha256(canonical_json(policy.to_document()))` — independent
+  of TOML key order.
+
+### Receipts (`receipts.py`)
+
+- `build_receipt(...)` builds the canonical schema `1.0` document, masks
+  topology (`dev-<hash>` aliases, `pci_bus_id="masked"`), sanitizes workload
+  and argv (home paths → `<home>`, raw GPU UUIDs → aliases), embeds placement
+  summary + VRAM budget, and computes `receipt_hash` over canonical JSON
+  excluding `receipt_hash` and `signature`.
+- `sign_receipt` / `compute_signature`: HMAC-SHA256 over canonical receipt
+  excluding `signature`; key from explicit argument or
+  `SILICON_SCHED_RECEIPT_KEY`; never serialized.
+- `write_receipt_file` (single JSON, 0600, atomic) and `ReceiptLog` (JSONL,
+  `fcntl` lock file, full-chain validation before append, atomic replace).
+- `verify_receipts` / `verify_receipt_file` return `VerifyResult` with hash,
+  chain, and signature errors; empty logs fail with "no receipts found".
+- `lease_state_hash(store_path)` = opaque SHA-256 of the store file bytes (or
+  empty bytes when missing) used for `lease_pre_hash`/`lease_post_hash`.
+
+### Replay (`replay.py`)
+
+- `replay_receipt(receipt, policy=None, base_dir=None)` verifies the receipt
+  hash, reconstructs the masked topology (`Topology.from_dict`) and workload,
+  recomputes placement via `plan_placement` (empty active leases), rebuilds
+  placement summary, optionally re-evaluates a current policy, regenerates
+  llama/sd-cli argv when the recorded argv is recognizable, and emits sorted
+  `drift` entries `{field, recorded, current}`. Pure/offline; reports
+  `lease_mutations=false`, `cooldown_mutations=false`.
+
+### HTTP & CLI wiring
+
+- `serve` accepts `--policy`; `make_server(..., policy=...)`; `GET /v1/policy`
+  returns active policy document/hash or `policy: null` + no-policy hash;
+  `POST /v1/verify-receipt` verifies body receipts with env key; `/v1/plan`
+  applies policy (policy denial sets `ok=false`, `placement_ok=true`,
+  `exit_code=2`).
+- `plan`/`emit-cmd`/`run` accept `--policy` and `--receipt-out`; `run`
+  evaluates policy before lease acquisition/spawn; receipts record
+  `lease_pre_hash`/`lease_post_hash` around supervised runs.
+- `demo` adds `policy-remote-endpoint-denied` (local_only denies remote URL +
+  non-loopback host) and `receipt-chain-verified` (ephemeral key signed
+  2-receipt chain).

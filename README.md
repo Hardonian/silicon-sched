@@ -24,6 +24,17 @@ Workload ──► Capability Filter ──► Physics Solver ──► Flock Le
                                           └──► serve    ──► loopback read-only /v1/* HTTP API
 ```
 
+## What's new in 0.4.0
+
+| Area | Capability |
+| --- | --- |
+| Deterministic policy kernel | Declarative TOML policy (`--policy`): `privacy_tier = "local_only"` refuses cloud/non-loopback endpoints and remote model URLs; thermal ceilings; allowed/denied precisions; strict `allowed_model_roots` (blocks `..` and escaping symlinks); host-RAM-offload allow + GiB cap; `require_flash_attn_for_ctx_over`; `deny_by_default`; deterministic violation ordering + `policy_hash`; denial exits `2` |
+| Proof-carrying receipts | Canonical JSON schema `1.0` with `receipt_id`, `timestamp_utc`, `prev_receipt_hash` chain, `policy_hash` + decision, masked `topology_hash`, workload/engine/argv, placement summary + VRAM budget, optional lease pre/post hashes, exit code, duration, `receipt_hash`; optional HMAC-SHA256 signature from `SILICON_SCHED_RECEIPT_KEY` (never written or printed) |
+| Receipt log | Append-only JSONL writer with `fcntl` lock, atomic temp+fsync+replace writes, `0600` permissions, and full-chain validation before appending |
+| Offline verification & replay | `verify-receipt <path>` checks canonical hash, chain continuity, and optional HMAC (exit 0 valid / 2 tampered); `replay <receipt.json> [--policy FILE]` re-evaluates recorded masked topology + workload and prints a deterministic drift diff with zero lease/cooldown mutation |
+| CLI/API wiring | `--policy` and `--receipt-out` on `plan`, `emit-cmd`, `run`; `serve --policy` with read-only `GET /v1/policy` and `POST /v1/verify-receipt`; `/v1/plan` applies the policy; `demo` adds a policy-blocked remote-endpoint step and a signed receipt-chain check |
+| Policy example | [`contrib/policies/local-strict.toml`](contrib/policies/local-strict.toml) |
+
 ## What's new in 0.3.0
 
 | Area | Capability |
@@ -81,6 +92,13 @@ silicon-sched explain image-gguf-safe \
 # 5. FP8 workload -> hard refusal with exact reasons (exit code 2)
 silicon-sched plan examples/workloads/fp8-llm.json \
   --topology examples/frankenstein_3gpu_no_p2p.json --store .state/leases.json
+
+# 6. Policy-gated plan + proof-carrying receipt, then verify offline
+silicon-sched plan image-gguf-safe \
+  --topology examples/frankenstein_3gpu_no_p2p.json --store .state/leases.json \
+  --policy contrib/policies/local-strict.toml --receipt-out .state/receipt.json
+silicon-sched verify-receipt .state/receipt.json
+silicon-sched replay .state/receipt.json --policy contrib/policies/local-strict.toml
 ```
 
 ### Demo output (verified, synthetic)
@@ -97,6 +115,10 @@ $ silicon-sched demo
 [PASS] moe-ram-offload: oversized MoE falls back to GPU+RAM offload with no-AVX-512 warning
   cmd: llama-server -m models/moe.gguf --host 127.0.0.1 --port 8080 --ctx-size 32768 --n-gpu-layers 999 --n-cpu-moe 24 --cache-type-k q8_0 --cache-type-v q8_0 --cache-ram 16384
   warn: Host CPU lacks AVX-512 (Zen2-class): CPU MoE/prompt processing is memory-bandwidth-bound; expect lower TG t/s.
+[PASS] policy-remote-endpoint-denied: local_only policy refuses remote endpoint + remote model URL (exit code 2)
+  result: policy_allowed=False violations=4 rules=privacy_tier
+[PASS] receipt-chain-verified: signed two-receipt chain verifies (canonical hash + prev chain + HMAC)
+  result: receipts=2 signatures_verified=2 chain_valid=True
 demo: ALL SCENARIOS PASS
 ```
 
@@ -175,6 +197,83 @@ The simulation steps a short queue through a real `LeaseManager` on an
 ephemeral store with a deterministic clock, fixed lease ids, and synthetic
 hardware — it never touches your host state.
 
+## Proof-Carrying Local Execution
+
+A policy file (`--policy contrib/policies/local-strict.toml`) is evaluated
+before any command is emitted or spawned. Violations are deterministic, sorted,
+and mapped to exit code `2`; denied admissions never touch lease or cooldown
+files.
+
+```json
+{
+  "ok": false,
+  "placement_ok": true,
+  "policy_decision": {
+    "allowed": false,
+    "policy_hash": "fa7d8591fe239c2de8f52687747e7cef0b456dca1ed80e9884a35bb16228bf69",
+    "violations": [
+      {
+        "rule": "max_temp_c",
+        "device_alias": "dev-5171d057",
+        "message": "GPU dev-5171d057 temperature 42.0 C is at or above policy max_temp_c 10.0 C"
+      }
+    ]
+  }
+}
+```
+
+`--receipt-out receipt.json` writes a canonical proof-carrying receipt
+(`0600`, atomic replace); `--receipt-out receipts.jsonl` appends to a
+hash-chained log. Raw GPU UUIDs, PCI BDFs, hostnames, home paths, prompts, and
+signing keys never appear in receipts — devices are recorded as `dev-<8hex>`
+aliases and topology is stored masked.
+
+```json
+{
+  "schema_version": "1.0",
+  "receipt_id": "rcpt-ea0bd093d2524d23",
+  "timestamp_utc": "2026-12-23T18:51:04Z",
+  "prev_receipt_hash": null,
+  "policy_hash": "9ebaa9ca67ded4268f2dd3b954fdf374da98ebdb6078b88a5d40e558973e9860",
+  "policy_decision": {"allowed": true, "violations": [], "policy_hash": "9ebaa9ca..."},
+  "topology_hash": "48804b3a0cbfeea22cc86891b9b32d0a006d1bcde19c81ffc3511470ba85082f",
+  "workload_preset": "image-gguf-safe",
+  "engine": "llama",
+  "emitted_argv": [],
+  "placement_summary": {
+    "mode": "single_gpu",
+    "selected_aliases": ["dev-5171d057"],
+    "estimated_peak_vram_mib": 9000,
+    "thermal_margin_c": 43.0
+  },
+  "lease_pre_hash": null,
+  "lease_post_hash": null,
+  "exit_code": 0,
+  "duration_s": 0.0,
+  "receipt_hash": "d7e1debe78b0d67aba5e4ad7bc1666a51209a3906b06fb7623c09c7e80a149b0"
+}
+```
+
+Set `SILICON_SCHED_RECEIPT_KEY` in the environment to attach an optional
+HMAC-SHA256 `signature` (the key is read only from the environment and is
+never written to receipts or printed). Offline verification and replay:
+
+```text
+$ silicon-sched verify-receipt receipt.json --json
+{"errors": [], "first_hash": "d7e1…", "last_hash": "d7e1…", "ok": true,
+ "receipts_checked": 1, "signatures_verified": 0}
+
+$ silicon-sched replay receipt.json --policy contrib/policies/local-strict.toml
+receipt: rcpt-ea0bd093d2524d23 (engine=llama)
+placement: mode=single_gpu selected=dev-5171d057
+lease mutations: no | cooldown mutations: no
+drift: none (deterministic match with current scheduler/policy)
+```
+
+`replay` re-runs the recorded masked topology + workload through the current
+scheduler and optional current policy and prints a JSON/text drift diff; exit
+`0` means no drift, exit `2` means drift or a tampered receipt.
+
 ## Using it on a real rig
 
 ```bash
@@ -204,12 +303,14 @@ silicon-sched lease reap
 silicon-sched doctor --fix
 
 # Loopback-only HTTP API (read-only status/plan endpoints)
-silicon-sched serve --host 127.0.0.1 --port 11490
+silicon-sched serve --host 127.0.0.1 --port 11490 --policy contrib/policies/local-strict.toml
 curl -s localhost:11490/healthz
 curl -s localhost:11490/v1/topology
 curl -s localhost:11490/v1/leases
+curl -s localhost:11490/v1/policy
 curl -s 'localhost:11490/v1/plan?preset=agent-64k'
 curl -s -X POST localhost:11490/v1/plan -d @examples/workloads/image-gguf.json
+curl -s -X POST localhost:11490/v1/verify-receipt -d @.state/receipt.json
 ```
 
 For CI, dry-runs, and "what-if I buy a second P40" planning, pass
@@ -222,7 +323,9 @@ For CI, dry-runs, and "what-if I buy a second P40" planning, pass
 | `/health`, `/healthz` | GET | Service/version health |
 | `/v1/topology` | GET | Full topology JSON |
 | `/v1/leases` | GET | Lease store snapshot (read-only, no reaping) |
-| `/v1/plan` | GET (`?preset=` or `?workload=<json>`) / POST (workload JSON) | Dry-run placement receipt + `exit_code` (0 ok, 2 rejected, 4 bad input); never mutates leases/cooldown |
+| `/v1/plan` | GET (`?preset=` or `?workload=<json>`) / POST (workload JSON) | Dry-run placement receipt + `exit_code` (0 ok, 2 rejected/policy denied, 4 bad input); never mutates leases/cooldown |
+| `/v1/policy` | GET | Active policy document + `policy_hash` (or `null` / no-policy hash) |
+| `/v1/verify-receipt` | POST (receipt JSON, receipts list, or `{"receipts": [...]}`) | Offline verification of canonical hash, chain, and optional HMAC signature; read-only |
 | `/status`, `/plan` | GET / POST | Legacy v0.2 endpoints (kept for compatibility) |
 
 Non-loopback binds are refused unless `--allow-non-loopback` is passed.
@@ -232,16 +335,18 @@ Non-loopback binds are refused unless `--allow-non-loopback` is passed.
 | Command | Purpose |
 | --- | --- |
 | `silicon-sched probe [--mock FILE] [--json] [--show-uuids]` | Read-only multi-vendor probe, or load a topology file (ids masked by default) |
-| `silicon-sched plan [WORKLOAD] [--config FILE] [--topology FILE] [--store PATH] [--explain] [--json] [--emit-cmd] [--engine llama\|sdcli]` | Deterministic placement receipt |
+| `silicon-sched plan [WORKLOAD] [--config FILE] [--topology FILE] [--store PATH] [--explain] [--json] [--emit-cmd] [--engine llama\|sdcli] [--policy FILE] [--receipt-out PATH]` | Deterministic placement receipt, optional policy gate and receipt |
 | `silicon-sched explain [WORKLOAD] [--config FILE] [--topology FILE] [--store PATH] [--json]` | Per-device score breakdown, VRAM budget, exact rejection reasons, advice |
-| `silicon-sched emit-cmd [WORKLOAD] [--engine llama\|sdcli] [--binary llama-server\|llama-cli] [--model PATH] [--host H] [--port N] [--json]` | Generate a safe `llama-server`/`llama-cli`/`sd-cli` command (exit 2 on refusal) |
+| `silicon-sched emit-cmd [WORKLOAD] [--engine llama\|sdcli] [--binary llama-server\|llama-cli] [--model PATH] [--host H] [--port N] [--policy FILE] [--receipt-out PATH] [--json]` | Generate a safe `llama-server`/`llama-cli`/`sd-cli` command (exit 2 on refusal/policy denial) |
+| `silicon-sched verify-receipt <PATH> [--json]` | Verify receipt hash, chain continuity and optional HMAC (exit 0 valid, 2 tampered/mismatch) |
+| `silicon-sched replay <RECEIPT.json> [--policy FILE] [--json]` | Offline replay + deterministic drift diff (no lease/cooldown mutation) |
 | `silicon-sched simulate [--json]` | Deterministic synthetic multi-job proof transcript |
 | `silicon-sched lease status\|acquire\|release\|reap [--timeout S] [--config FILE] [--store PATH]` | Crash-proof priority lease store |
-| `silicon-sched run [WORKLOAD] [--config FILE] [--topology FILE] [--dry-run] [--telemetry PATH] -- <cmd...>` | Supervised run with thermal/reserve trip |
+| `silicon-sched run [WORKLOAD] [--config FILE] [--topology FILE] [--dry-run] [--telemetry PATH] [--policy FILE] [--receipt-out PATH] -- <cmd...>` | Supervised run with policy gate, thermal/reserve trip, receipt |
 | `silicon-sched doctor [--config FILE] [--store PATH] [--fix] [--json]` | Store health: stale/dead leases, corruption, orphan temps |
 | `silicon-sched calibrate\|stats --telemetry PATH [--window N] [--json]` | Read-only telemetry summary and reserve/thermal suggestions |
 | `silicon-sched demo [--json]` | Synthetic demo scenarios (no live hardware/state) |
-| `silicon-sched serve [--host 127.0.0.1] [--port 11490] [--allow-non-loopback]` | Loopback-only HTTP API |
+| `silicon-sched serve [--host 127.0.0.1] [--port 11490] [--policy FILE] [--allow-non-loopback]` | Loopback-only HTTP API |
 
 ### Exit-code contract (for shell wrappers)
 
@@ -343,14 +448,38 @@ The full set of invariants lives in
 - **Loopback-only HTTP API** — `127.0.0.1` by default; non-loopback refused
   without an explicit flag; `/v1/plan` is dry-run and can never execute a
   command or mutate leases/cooldown.
+- **Fail-closed policy gate** — invalid/missing required policy fields exit 4;
+  denials exit 2; `local_only` refuses remote endpoints/URLs; strict model-root
+  checks block traversal and escaping symlinks; denied admissions leave
+  cooldown bytes/mtime/size/inode untouched.
+- **Tamper-evident receipts** — canonical sorted-key SHA-256 `receipt_hash`
+  over every field except `signature`, `prev_receipt_hash` chain continuity
+  across JSONL logs, optional HMAC-SHA256 verified offline; receipts contain
+  aliases/masked topology only and never signing keys.
 - **Supervised runner** — injectable telemetry, thermal/reserve trip with
   `SIGTERM → grace → SIGKILL`, lease always released in `finally`.
 - **Privacy by default** — `probe` masks device ids and PCI addresses;
   telemetry logs aliases only; repo tests scan for real UUIDs, PCI BDFs, home
   paths, emails, tokens, keys, and the local hostname.
 
-## Honest caveats (v0.3.0)
+## Honest caveats (v0.4.0)
 
+- **Receipts record masked synthetic topology** (`dev-<hash>` aliases, masked
+  PCI) for privacy. Replay can only detect drift that is visible on that
+  masked record; raw device identity and host-specific absolute paths are
+  intentionally absent (home paths in argv are redacted to `<home>`).
+- HMAC signatures prove integrity + knowledge of the shared env key, not
+  identity or provenance. The key is read only from
+  `SILICON_SCHED_RECEIPT_KEY`; keep it out of logs and rotate it if exposed.
+- Replay evaluates with an empty active-lease set (lease state is not embedded
+  in receipts; only opaque `lease_pre_hash`/`lease_post_hash` are recorded),
+  so drift caused solely by concurrent leases is expected.
+- `allowed_model_roots` is a lexical + symlink-resolved prefix check performed
+  at evaluation time against the current working directory; it is not a
+  sandbox for the spawned process (the runner still executes your command).
+- Policy `max_temp_c` / `max_projected_temp_c` apply to the selected GPUs;
+  `require_flash_attn_for_ctx_over` applies when `ctx_size` is strictly
+  greater than the threshold.
 - The per-vendor capability tables are conservative **baselines**, not
   benchmark results. Verify vendor-specific flags (especially AMD FP8 and
   Apple Metal kernels) against your runtime before relying on them; unknown
@@ -386,4 +515,5 @@ PyYAML is not required; JSON and a safe YAML subset are parsed in-tree.
 MIT — see [`LICENSE`](LICENSE). Citation metadata is in
 [`CITATION.cff`](CITATION.cff). Security policy: [`SECURITY.md`](SECURITY.md).
 Contributions: [`CONTRIBUTING.md`](CONTRIBUTING.md). Release notes:
+[`docs/RELEASE_NOTES_v0.4.0.md`](docs/RELEASE_NOTES_v0.4.0.md) and
 [`docs/RELEASE_NOTES_v0.3.0.md`](docs/RELEASE_NOTES_v0.3.0.md).

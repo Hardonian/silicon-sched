@@ -1,0 +1,24 @@
+# Strict local-only policy example for silicon-sched (S19/S22).
+# Use with: silicon-sched plan ... --policy contrib/policies/local-strict.toml
+# Relative model roots resolve against the current working directory.
+
+version = 1
+privacy_tier = "local_only"
+
+# Locked-down environments can set true: then allowed_precisions and
+# allowed_model_roots must be explicitly configured, and privacy_tier must be
+# local_only.
+deny_by_default = false
+
+max_temp_c = 80.0
+max_projected_temp_c = 84.0
+
+allowed_precisions = ["fp16"]
+denied_precisions = ["fp8", "bf16"]
+
+allowed_model_roots = ["models", "outputs"]
+
+allow_host_ram_offload = true
+max_host_ram_offload_gib = 96.0
+
+require_flash_attn_for_ctx_over = 65536

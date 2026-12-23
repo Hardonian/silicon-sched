@@ -2,6 +2,58 @@
 
 All notable changes to this project are documented here.
 
+## [0.4.0] - 2026-12-23
+
+### Added
+
+- **Policy kernel** (`policy.py`, `canonical.py`): declarative TOML loader via
+  `tomllib` with strict schema/type validation; rules for `privacy_tier`
+  (`local_only` refuses non-loopback endpoints/remote model URLs/remote argv
+  references), `max_temp_c`, `max_projected_temp_c`, `allowed_precisions`,
+  `denied_precisions`, `allowed_model_roots` (normalized prefix check blocking
+  `..` traversal and escaping symlinks), `allow_host_ram_offload` + GiB cap,
+  `require_flash_attn_for_ctx_over`, and `deny_by_default`. Deterministic
+  `PolicyDecision` with sorted `RuleViolation` entries and `policy_hash`;
+  denial maps to exit code `2`; invalid policy is exit `4`.
+- **Proof-carrying receipts** (`receipts.py`): canonical schema `1.0` with
+  `receipt_id`, `timestamp_utc`, `prev_receipt_hash`, `policy_hash` +
+  `policy_decision`, masked `topology_hash` + replayable `topology_masked`,
+  sanitized workload, `workload_preset`, `engine`, sanitized `emitted_argv`,
+  `placement_summary` (aliases, score breakdown, VRAM budget, warnings),
+  `lease_pre_hash`/`lease_post_hash`, `exit_code`, `duration_s`,
+  `receipt_hash` (SHA-256 over canonical sorted-key JSON excluding
+  `receipt_hash`/`signature`), optional HMAC-SHA256 `signature` from
+  `SILICON_SCHED_RECEIPT_KEY`. Append-only JSONL `ReceiptLog` with `fcntl`
+  lock, full-chain validation before append, atomic temp+fsync+replace writes,
+  and `0600` creation mode; single-file writer too.
+- **Offline verification & replay**: `verify-receipt <path>` (single JSON or
+  JSONL) verifies hash, chain continuity and optional HMAC (exit 0/2);
+  `replay <receipt.json> [--policy]` re-evaluates masked topology/workload
+  against current scheduler/policy and prints deterministic drift diff with
+  zero lease/cooldown mutation.
+- **CLI/API wiring**: `--policy` and `--receipt-out` (`.json` single /
+  `.jsonl` chain; auto-signs when the env key is set) on `plan`, `emit-cmd`,
+  `run`; policy evaluated before lease admission/spawn; `serve --policy` with
+  read-only `GET /v1/policy` and `POST /v1/verify-receipt`; `/v1/plan` applies
+  policy and returns exit-equivalent status; `demo` adds a policy-blocked
+  remote-endpoint step and a signed two-receipt chain check.
+- Example policy `contrib/policies/local-strict.toml`.
+
+### Changed
+
+- `plan --json` with a policy reports overall `ok` plus `placement_ok`, and
+  `--receipt-out` writes denied receipts with `policy_decision` and exit code.
+- `emit-cmd --json` adds `command_ok`, policy decision/hash, and sets `ok`
+  to the combined result.
+- Version 0.4.0; README/CHANGELOG/SECURITY/ARCHITECTURE/CONTRIBUTING updated.
+
+### Preserved
+
+- Failed-Admission Cooldown Invariant (policy denial leaves cooldown and
+  lease store untouched), flock exclusivity, dead-PID/TTL reap,
+  SIGTERM→SIGKILL runner cleanup, loopback-only `serve` default, telemetry
+  read-only summary, and all prior tests.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

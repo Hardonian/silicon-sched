@@ -86,6 +86,19 @@ particular:
 14. **Release workflow safety.** Tag-triggered release builds pass
     `github.ref_name` through `env:` (never interpolated into shell/Python),
     pin actions to full commit SHAs, and require `contents: read`.
+15. **Policy gates fail closed.** Policy parsing rejects unknown keys, bad
+    types, missing required fields, and conflicting precision lists (exit 4).
+    Evaluation ordering is deterministic; denial exits 2 and never writes lease
+    or cooldown files. Extend rules only with tests for allow/deny + cooldown
+    preservation.
+16. **Receipts are privacy-safe and tamper-evident.** Receipts store masked
+    topology aliases and sanitized argv/workload only; never raw GPU UUIDs,
+    PCI BDFs, hostnames, home paths, prompts, or signing keys. Any receipt
+    field change must go through `compute_receipt_hash` and chain tests; HMAC
+    keys come only from `SILICON_SCHED_RECEIPT_KEY`.
+17. **Replay is offline and read-only.** `replay` re-evaluates the recorded
+    masked topology/workload under current logic and must not touch lease
+    stores, cooldown files, or the network.
 
 ## Pull requests
 

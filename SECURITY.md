@@ -51,6 +51,22 @@ Security-relevant properties that are in scope and tested:
   passes `github.ref_name` via `env:` (never interpolated into a shell/Python
   program), pins every action to a 40-character commit SHA, and declares
   `permissions: contents: read`. No publishing secrets are used.
+- **Receipts contain no raw identifiers or secrets.** Receipts record devices
+  as `dev-<8hex>` aliases, mask PCI addresses, redact home paths to `<home>`,
+  and never include prompts, model contents, or signing keys. HMAC signing
+  keys are read only from `SILICON_SCHED_RECEIPT_KEY`.
+- **Receipt logs use atomic, owner-only writes.** Single-file and JSONL log
+  writers use temp file + `fsync` + `os.replace`, `0600` permissions,
+  `fcntl.flock` on a lock file, and validate the existing hash chain before
+  appending (a tampered log is refused).
+- **Policy paths are checked, not trusted.** `allowed_model_roots` rejects
+  URL schemes, NUL bytes, `..` traversal components, and symlinks resolving
+  outside the allowed roots. It is an evaluation-time check, not a process
+  sandbox; use OS-level isolation for hostile workloads.
+- **Verify/replay are offline.** `verify-receipt`, `replay`, `GET /v1/policy`
+  and `POST /v1/verify-receipt` do not read arbitrary filesystem paths from
+  requests, do not mutate lease/cooldown state, and do not contact the
+  network.
 - **Bounded request bodies.** The HTTP API reads at most 1 MiB per request.
 - **Owner-only state files.** Lease store, cooldown file, and lock file are
   written with mode `0600` on POSIX systems, and store writes are atomic

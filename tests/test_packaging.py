@@ -10,7 +10,7 @@ from conftest import REPO_ROOT
 
 
 def test_version_consistent_across_metadata() -> None:
-    assert silicon_sched.__version__ == "0.3.0"
+    assert silicon_sched.__version__ == "0.4.0"
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == silicon_sched.__version__
     assert pyproject["project"]["name"] == "silicon-sched"
@@ -18,7 +18,7 @@ def test_version_consistent_across_metadata() -> None:
     assert pyproject["project"]["requires-python"] == ">=3.11"
     assert pyproject["project"]["scripts"] == {"silicon-sched": "silicon_sched.cli:main"}
     citation = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    assert "version: 0.3.0" in citation
+    assert "version: 0.4.0" in citation
 
 
 def test_hatch_wheel_packages_only_runtime_module() -> None:
@@ -30,6 +30,7 @@ def test_hatch_wheel_packages_only_runtime_module() -> None:
         "__init__.py",
         "__main__.py",
         "api.py",
+        "canonical.py",
         "capabilities.py",
         "cli.py",
         "codegen.py",
@@ -39,8 +40,11 @@ def test_hatch_wheel_packages_only_runtime_module() -> None:
         "lease.py",
         "mini_yaml.py",
         "models.py",
+        "policy.py",
         "probe.py",
         "profiles.py",
+        "receipts.py",
+        "replay.py",
         "runner.py",
         "scheduler.py",
         "simulate.py",
@@ -59,6 +63,9 @@ def test_release_workflow_is_hardened_and_tag_only() -> None:
     assert "sha256sum * > SHA256SUMS.txt" in workflow
     assert "smoke-venv" in workflow
     assert '"$RUNNER_TEMP/smoke-venv/bin/silicon-sched" demo' in workflow
+    assert (
+        '"$RUNNER_TEMP/smoke-venv/bin/silicon-sched" verify-receipt smoke-receipt.json' in workflow
+    )
     assert "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" in workflow
     assert "actions/checkout@11d5960a326750d5838078e36cf38b85af677262" in workflow
     assert "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065" in workflow
@@ -76,5 +83,6 @@ def test_package_smoke_script_present_and_executable() -> None:
     assert "ALL SCENARIOS PASS" in text
     assert "--version" in text and "--help" in text
     assert "SHA256SUMS.txt" in text
+    assert "verify-receipt" in text and "smoke-receipt.json" in text
     assert hasattr(script.stat(), "st_mode")
     assert script.stat().st_mode & 0o111

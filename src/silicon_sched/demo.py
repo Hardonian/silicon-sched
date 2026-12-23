@@ -7,12 +7,17 @@ on an embedded mixed-GPU fixture (V100-class HBM2 + P40-class 24G + RTX
 
 from __future__ import annotations
 
+import secrets
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .codegen import CommandPlan, generate_command
 from .models import GPUDevice, HostCPU, PlacementReceipt, Topology, Workload
+from .policy import Policy, evaluate_policy
 from .profiles import get_preset
+from .receipts import ReceiptLog, build_receipt, verify_receipts
 from .scheduler import plan_placement
 
 V100_UUID = "GPU-synth-v100-16g"
@@ -115,18 +120,22 @@ class DemoStep:
     expected: str
     passed: bool
     summary: str
-    receipt: PlacementReceipt
+    receipt: PlacementReceipt | None
     command: CommandPlan | None
+    extra: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "name": self.name,
             "expected": self.expected,
             "passed": self.passed,
             "summary": self.summary,
-            "receipt": self.receipt.to_dict(),
+            "receipt": self.receipt.to_dict() if self.receipt is not None else None,
             "command": self.command.to_dict() if self.command is not None else None,
         }
+        if self.extra is not None:
+            payload["extra"] = self.extra
+        return payload
 
 
 def _step(
@@ -180,8 +189,94 @@ def _step(
     )
 
 
+def _policy_remote_endpoint_step(topology: Topology) -> DemoStep:
+    policy = Policy(privacy_tier="local_only")
+    workload = get_preset("image-gguf-safe")
+    placement = plan_placement(topology, workload)
+    remote_url = "https://models.example.invalid/image.gguf"
+    argv = ("llama-server", "-m", remote_url, "--host", "0.0.0.0")
+    decision = evaluate_policy(
+        policy,
+        topology,
+        workload,
+        placement,
+        model_path=remote_url,
+        endpoint_host="0.0.0.0",
+        argv=argv,
+    )
+    rules = sorted({violation.rule for violation in decision.violations})
+    passed = (not decision.allowed) and "privacy_tier" in rules
+    summary = (
+        f"policy_allowed={decision.allowed} violations={len(decision.violations)} "
+        f"rules={','.join(rules)}"
+    )
+    return DemoStep(
+        name="policy-remote-endpoint-denied",
+        expected="local_only policy refuses remote endpoint + remote model URL (exit code 2)",
+        passed=passed,
+        summary=summary,
+        receipt=None,
+        command=None,
+        extra={"policy_decision": decision.to_dict()},
+    )
+
+
+def _receipt_chain_step(topology: Topology) -> DemoStep:
+    workload = get_preset("image-gguf-safe")
+    placement = plan_placement(topology, workload)
+    command = generate_command(placement, workload, topology)
+    policy = Policy(privacy_tier="local_only")
+    decision = evaluate_policy(
+        policy,
+        topology,
+        workload,
+        placement,
+        model_path=workload.model_path,
+        argv=command.argv if command.ok else (),
+    )
+    key = secrets.token_hex(32)
+    with tempfile.TemporaryDirectory(prefix="silicon-sched-demo-") as tmp:
+        log = ReceiptLog(Path(tmp) / "receipts.jsonl")
+        for index in range(2):
+            document = build_receipt(
+                topology=topology,
+                workload=workload,
+                receipt=placement,
+                engine="llama",
+                emitted_argv=command.argv if command.ok else (),
+                policy_decision=decision,
+                warnings=command.warnings,
+                exit_code=0,
+                duration_s=0.0,
+                timestamp_utc=f"2026-01-01T00:00:0{index}Z",
+                receipt_id=f"rcpt-demo-{index + 1:04d}",
+            )
+            log.append(document, signing_key=key)
+        verified = verify_receipts(log.read_receipts(), key=key)
+    del key  # never logged, stored, or returned
+    passed = verified.ok and verified.receipts_checked == 2 and verified.signatures_verified == 2
+    summary = (
+        f"receipts={verified.receipts_checked} signatures_verified={verified.signatures_verified} "
+        f"chain_valid={verified.ok}"
+    )
+    return DemoStep(
+        name="receipt-chain-verified",
+        expected="signed two-receipt chain verifies (canonical hash + prev chain + HMAC)",
+        passed=passed,
+        summary=summary,
+        receipt=None,
+        command=None,
+        extra={
+            "receipts_checked": verified.receipts_checked,
+            "signatures_verified": verified.signatures_verified,
+            "chain_valid": verified.ok,
+            "errors": list(verified.errors),
+        },
+    )
+
+
 def run_demo() -> dict[str, Any]:
-    """Run the four synthetic demo scenarios; returns a JSON-serializable report."""
+    """Run the synthetic demo scenarios; returns a JSON-serializable report."""
     topology = synthetic_topology()
     steps = [
         _step(
@@ -223,6 +318,8 @@ def run_demo() -> dict[str, Any]:
             expect_flag="--n-cpu-moe",
             expect_warning="AVX-512",
         ),
+        _policy_remote_endpoint_step(topology),
+        _receipt_chain_step(topology),
     ]
     return {
         "ok": all(step.passed for step in steps),

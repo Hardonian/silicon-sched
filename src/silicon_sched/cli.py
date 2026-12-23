@@ -36,8 +36,18 @@ from .lease import (
 )
 from .mini_yaml import MiniYamlError
 from .models import AdmissionDenied, PlacementReceipt, Topology, Workload
+from .policy import Policy, PolicyDecision, PolicyError, evaluate_policy, load_policy
 from .probe import ProbeError, load_topology, load_workload, probe_live
 from .profiles import PRESET_NAMES, get_preset
+from .receipts import (
+    ReceiptError,
+    ReceiptLog,
+    build_receipt,
+    lease_state_hash,
+    verify_receipt_file,
+    write_receipt_file,
+)
+from .replay import format_replay, replay_receipt
 from .runner import default_telemetry, run_supervised
 from .scheduler import DEFAULT_HORIZON_MIN, plan_placement
 from .simulate import format_simulation, run_simulation
@@ -61,6 +71,68 @@ class _Parser(argparse.ArgumentParser):
 
 def _json_dump(payload: Any) -> str:
     return json.dumps(payload, indent=2, sort_keys=True)
+
+
+def _load_policy(path: str | None) -> Policy | None:
+    if not path:
+        return None
+    try:
+        return load_policy(path)
+    except PolicyError as exc:
+        raise CliError(f"invalid policy: {exc}") from exc
+
+
+def _policy_lines(decision: PolicyDecision) -> list[str]:
+    status = "ALLOWED" if decision.allowed else "DENIED"
+    lines = [f"policy: {status} (hash {decision.policy_hash})"]
+    for violation in decision.violations:
+        lines.append(f"  - [{violation.rule}] {violation.message}")
+    return lines
+
+
+def _detect_engine(command: Sequence[str]) -> str:
+    if command and Path(command[0]).name.startswith("sd-cli"):
+        return "sdcli"
+    return "llama"
+
+
+def _write_receipt(
+    path: str | None,
+    *,
+    topology: Topology,
+    workload: Workload,
+    receipt: PlacementReceipt,
+    engine: str,
+    emitted_argv: Sequence[str],
+    policy_decision: PolicyDecision | None,
+    warnings: Sequence[str] = (),
+    lease_pre_hash: str | None = None,
+    lease_post_hash: str | None = None,
+    exit_code: int = 0,
+    duration_s: float = 0.0,
+) -> None:
+    if not path:
+        return
+    try:
+        document = build_receipt(
+            topology=topology,
+            workload=workload,
+            receipt=receipt,
+            engine=engine,
+            emitted_argv=emitted_argv,
+            policy_decision=policy_decision,
+            warnings=warnings,
+            lease_pre_hash=lease_pre_hash,
+            lease_post_hash=lease_post_hash,
+            exit_code=exit_code,
+            duration_s=duration_s,
+        )
+        if path.endswith(".jsonl"):
+            ReceiptLog(path).append(document)
+        else:
+            write_receipt_file(path, document)
+    except (ReceiptError, OSError) as exc:
+        raise CliError(f"cannot write receipt: {exc}") from exc
 
 
 # ------------------------------------------------------------------ resolution
@@ -235,6 +307,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     topology = _resolve_topology(args.topology, config)
     manager = LeaseManager(_resolve_store(args, config))
     horizon = _horizon_min(config)
+    policy = _load_policy(args.policy)
     receipt = plan_placement(topology, workload, manager.active_leases(), horizon_min=horizon)
     command: CommandPlan | None = None
     if args.emit_cmd:
@@ -246,25 +319,63 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             horizon_min=horizon,
             engine=args.engine,
         )
+    policy_decision: PolicyDecision | None = None
+    if policy is not None:
+        policy_argv = command.argv if command is not None and command.ok else ()
+        policy_decision = evaluate_policy(
+            policy,
+            topology,
+            workload,
+            receipt,
+            engine=args.engine,
+            model_path=args.model,
+            argv=policy_argv,
+        )
+    policy_allowed = policy_decision.allowed if policy_decision is not None else True
+    ok = receipt.ok and (command is None or command.ok) and policy_allowed
+    exit_code = EXIT_OK if ok else EXIT_DENIED
     if args.json:
         payload = receipt.to_dict()
         if command is not None:
             payload["command"] = command.to_dict()
+        if policy_decision is not None:
+            payload["policy_decision"] = policy_decision.to_dict()
+            payload["policy_hash"] = policy_decision.policy_hash
+            payload["placement_ok"] = receipt.ok
+            payload["ok"] = ok
         print(_json_dump(payload))
     else:
         print(format_receipt_text(receipt, explain=bool(args.explain)))
+        if policy_decision is not None:
+            for line in _policy_lines(policy_decision):
+                print(line)
         if command is not None:
-            if command.ok:
+            if not command.ok:
+                print("command: REFUSED")
+                for reason in command.refusal_reasons:
+                    print(f"  {reason}")
+            elif policy_allowed:
                 print("")
                 print(f"command: {command.shell_line}")
                 for warning in command.warnings:
                     print(f"warning: {warning}", file=sys.stderr)
             else:
-                print("command: REFUSED")
-                for reason in command.refusal_reasons:
-                    print(f"  {reason}")
-    ok = receipt.ok and (command is None or command.ok)
-    return EXIT_OK if ok else EXIT_DENIED
+                print("command: BLOCKED BY POLICY")
+    if args.receipt_out:
+        _write_receipt(
+            args.receipt_out,
+            topology=topology,
+            workload=workload,
+            receipt=receipt,
+            engine=args.engine,
+            emitted_argv=command.argv
+            if command is not None and command.ok and policy_allowed
+            else (),
+            policy_decision=policy_decision,
+            warnings=command.warnings if command is not None else (),
+            exit_code=exit_code,
+        )
+    return exit_code
 
 
 def _cmd_emit_cmd(args: argparse.Namespace) -> int:
@@ -273,6 +384,7 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
     topology = _resolve_topology(args.topology, config)
     manager = LeaseManager(_resolve_store(args, config))
     horizon = _horizon_min(config)
+    policy = _load_policy(args.policy)
     receipt = plan_placement(topology, workload, manager.active_leases(), horizon_min=horizon)
     command = generate_command(
         receipt,
@@ -285,20 +397,58 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
         horizon_min=horizon,
         engine=args.engine,
     )
+    policy_decision: PolicyDecision | None = None
+    if policy is not None:
+        policy_decision = evaluate_policy(
+            policy,
+            topology,
+            workload,
+            receipt,
+            engine=args.engine,
+            model_path=args.model,
+            endpoint_host=args.host,
+            argv=command.argv if command.ok else (),
+        )
+    policy_allowed = policy_decision.allowed if policy_decision is not None else True
+    success = command.ok and policy_allowed
+    exit_code = EXIT_OK if success else EXIT_DENIED
     if args.json:
-        payload = {
+        payload: dict[str, Any] = {
             "workload": workload.id,
             "placement_mode": receipt.mode,
             **command.to_dict(),
+            "command_ok": command.ok,
+            "ok": success,
         }
+        if policy_decision is not None:
+            payload["policy_decision"] = policy_decision.to_dict()
+            payload["policy_hash"] = policy_decision.policy_hash
         print(_json_dump(payload))
-    elif command.ok:
+    elif command.ok and policy_allowed:
         print(command.shell_line)
         for warning in command.warnings:
             print(f"warning: {warning}", file=sys.stderr)
-    else:
+    elif not command.ok:
         print("REFUSED: " + "; ".join(command.refusal_reasons), file=sys.stderr)
-    return EXIT_OK if command.ok else EXIT_DENIED
+    else:
+        assert policy_decision is not None
+        print(
+            "POLICY DENIED: " + "; ".join(v.message for v in policy_decision.violations),
+            file=sys.stderr,
+        )
+    if args.receipt_out:
+        _write_receipt(
+            args.receipt_out,
+            topology=topology,
+            workload=workload,
+            receipt=receipt,
+            engine=args.engine,
+            emitted_argv=command.argv if success else (),
+            policy_decision=policy_decision,
+            warnings=command.warnings,
+            exit_code=exit_code,
+        )
+    return exit_code
 
 
 def _cmd_lease(args: argparse.Namespace) -> int:
@@ -351,16 +501,76 @@ def _cmd_run(args: argparse.Namespace) -> int:
     topology = _resolve_topology(args.topology, config)
     manager = LeaseManager(_resolve_store(args, config))
     horizon = _horizon_min(config)
-    if args.dry_run:
-        receipt = plan_placement(topology, workload, manager.active_leases(), horizon_min=horizon)
-        if args.json:
-            print(_json_dump(receipt.to_dict()))
-        else:
-            print(format_receipt_text(receipt, explain=bool(args.explain)))
-        return EXIT_OK if receipt.ok else EXIT_DENIED
+    policy = _load_policy(args.policy)
     command = list(args.cmd)
+    engine = _detect_engine(command)
+    planned = plan_placement(topology, workload, manager.active_leases(), horizon_min=horizon)
+    if args.dry_run:
+        policy_decision: PolicyDecision | None = None
+        if policy is not None:
+            policy_decision = evaluate_policy(
+                policy, topology, workload, planned, engine=engine, argv=tuple(command)
+            )
+        policy_allowed = policy_decision.allowed if policy_decision is not None else True
+        ok = planned.ok and policy_allowed
+        exit_code = EXIT_OK if ok else EXIT_DENIED
+        if args.json:
+            payload = planned.to_dict()
+            if policy_decision is not None:
+                payload["policy_decision"] = policy_decision.to_dict()
+                payload["policy_hash"] = policy_decision.policy_hash
+            print(_json_dump(payload))
+        else:
+            print(format_receipt_text(planned, explain=bool(args.explain)))
+            if policy_decision is not None:
+                for line in _policy_lines(policy_decision):
+                    print(line)
+        if args.receipt_out:
+            _write_receipt(
+                args.receipt_out,
+                topology=topology,
+                workload=workload,
+                receipt=planned,
+                engine=engine,
+                emitted_argv=tuple(command) if ok else (),
+                policy_decision=policy_decision,
+                exit_code=exit_code,
+            )
+        return exit_code
     if not command:
         raise CliError("run requires a command after '--' (use --dry-run to only plan)")
+    policy_decision = None
+    if policy is not None:
+        policy_decision = evaluate_policy(
+            policy, topology, workload, planned, engine=engine, argv=tuple(command)
+        )
+    if policy_decision is not None and not policy_decision.allowed:
+        message = "; ".join(v.message for v in policy_decision.violations)
+        if args.json:
+            print(
+                _json_dump(
+                    {
+                        "ok": False,
+                        "exit_code": EXIT_DENIED,
+                        "policy_decision": policy_decision.to_dict(),
+                        "error": message,
+                    }
+                )
+            )
+        else:
+            print(f"POLICY DENIED: {message}")
+        if args.receipt_out:
+            _write_receipt(
+                args.receipt_out,
+                topology=topology,
+                workload=workload,
+                receipt=planned,
+                engine=engine,
+                emitted_argv=(),
+                policy_decision=policy_decision,
+                exit_code=EXIT_DENIED,
+            )
+        return EXIT_DENIED
     telemetry_path = args.telemetry or (config.defaults.telemetry if config else None)
     recorder = TelemetryRecorder(telemetry_path) if telemetry_path else None
     metrics_fn = None
@@ -372,6 +582,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             return pp_value, tg_value
 
         metrics_fn = _metrics
+    lease_pre_hash = lease_state_hash(manager.store_path)
     result = run_supervised(
         command,
         workload,
@@ -384,11 +595,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
         telemetry_recorder=recorder,
         metrics_fn=metrics_fn,
     )
+    lease_post_hash = lease_state_hash(manager.store_path)
     if result.denied is not None:
         if args.json:
             print(_json_dump(result.denied.to_dict()))
         else:
             print(f"ADMISSION DENIED: {result.denied.advice or '; '.join(result.denied.reasons)}")
+        if args.receipt_out:
+            _write_receipt(
+                args.receipt_out,
+                topology=topology,
+                workload=workload,
+                receipt=planned,
+                engine=engine,
+                emitted_argv=(),
+                policy_decision=policy_decision,
+                lease_pre_hash=lease_pre_hash,
+                lease_post_hash=lease_post_hash,
+                exit_code=EXIT_DENIED,
+                duration_s=result.duration_s,
+            )
         return EXIT_DENIED
     payload = {
         "exit_code": result.exit_code,
@@ -398,6 +624,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "duration_s": result.duration_s,
         "released": result.released,
     }
+    if policy_decision is not None:
+        payload["policy_decision"] = policy_decision.to_dict()
     if args.json:
         print(_json_dump(payload))
     else:
@@ -407,12 +635,28 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"duration={result.duration_s:.2f}s"
         )
     if result.stop_reason == "spawn_error":
-        return EXIT_INPUT
-    if result.stop_reason == "timeout":
-        return EXIT_BUSY
-    if result.stop_reason in ("thermal_trip", "reserve_breach"):
-        return 143
-    return result.exit_code if 0 <= result.exit_code <= 255 else EXIT_ERROR
+        cli_exit = EXIT_INPUT
+    elif result.stop_reason == "timeout":
+        cli_exit = EXIT_BUSY
+    elif result.stop_reason in ("thermal_trip", "reserve_breach"):
+        cli_exit = 143
+    else:
+        cli_exit = result.exit_code if 0 <= result.exit_code <= 255 else EXIT_ERROR
+    if args.receipt_out:
+        _write_receipt(
+            args.receipt_out,
+            topology=topology,
+            workload=workload,
+            receipt=planned,
+            engine=engine,
+            emitted_argv=tuple(command),
+            policy_decision=policy_decision,
+            lease_pre_hash=lease_pre_hash,
+            lease_post_hash=lease_post_hash,
+            exit_code=cli_exit,
+            duration_s=result.duration_s,
+        )
+    return cli_exit
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -509,10 +753,62 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
     return EXIT_OK if bool(report["ok"]) else EXIT_ERROR
 
 
+def _cmd_verify_receipt(args: argparse.Namespace) -> int:
+    path = Path(args.path)
+    if not path.exists():
+        raise CliError(f"receipt not found: {args.path}")
+    if not path.is_file():
+        raise CliError(f"receipt path is not a file: {args.path}")
+    try:
+        result = verify_receipt_file(path)
+    except (ReceiptError, OSError) as exc:
+        raise CliError(f"cannot read receipt: {exc}") from exc
+    if args.json:
+        print(_json_dump(result.to_dict()))
+    else:
+        print(f"verify-receipt: {'VALID' if result.ok else 'INVALID'}")
+        print(f"receipts checked: {result.receipts_checked}")
+        print(f"signatures verified: {result.signatures_verified}")
+        if result.first_hash:
+            print(f"first hash: {result.first_hash}")
+        if result.last_hash:
+            print(f"last hash: {result.last_hash}")
+        for error in result.errors:
+            print(f"  - {error}")
+    return EXIT_OK if result.ok else EXIT_DENIED
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    path = Path(args.receipt_path)
+    if not path.is_file():
+        raise CliError(f"receipt not found: {args.receipt_path}")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CliError(f"cannot read receipt: {exc}") from exc
+    if not isinstance(document, dict):
+        raise CliError("receipt must be a JSON object")
+    policy = _load_policy(args.policy)
+    try:
+        report = replay_receipt(document, policy=policy)
+    except ReceiptError as exc:
+        if args.json:
+            print(_json_dump({"ok": False, "exit_code": EXIT_DENIED, "error": str(exc)}))
+        else:
+            print(f"replay: INVALID ({exc})")
+        return EXIT_DENIED
+    if args.json:
+        print(_json_dump(report))
+    else:
+        print(format_replay(report))
+    return EXIT_OK if bool(report["ok"]) else EXIT_DENIED
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     config = _optional_config(args)
     topology = _resolve_topology(args.topology, config)
     manager = LeaseManager(_resolve_store(args, config))
+    policy = _load_policy(args.policy)
     server = make_server(
         args.host,
         args.port,
@@ -520,6 +816,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         manager,
         allow_non_loopback=bool(args.allow_non_loopback),
         horizon_min=_horizon_min(config),
+        policy=policy,
     )
     raw_host = server.server_address[0]
     bind_host = (
@@ -595,6 +892,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="llama",
         help="command engine for --emit-cmd (default: llama)",
     )
+    plan.add_argument("--policy", metavar="FILE", default=None, help="TOML policy file")
+    plan.add_argument(
+        "--receipt-out",
+        metavar="PATH",
+        default=None,
+        help="write proof-carrying receipt (JSON/.jsonl)",
+    )
 
     emit = sub.add_parser("emit-cmd", help="emit a llama.cpp / sd-cli command for a workload")
     _add_workload_arg(emit)
@@ -611,6 +915,13 @@ def build_parser() -> argparse.ArgumentParser:
     emit.add_argument("--host", default="127.0.0.1")
     emit.add_argument("--port", type=int, default=8080)
     emit.add_argument("--json", action="store_true")
+    emit.add_argument("--policy", metavar="FILE", default=None, help="TOML policy file")
+    emit.add_argument(
+        "--receipt-out",
+        metavar="PATH",
+        default=None,
+        help="write proof-carrying receipt (JSON/.jsonl)",
+    )
 
     explain = sub.add_parser(
         "explain", help="explain a placement: per-device scores, rejections, VRAM budget"
@@ -670,6 +981,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--pp-tok-s", type=float, default=None, help="observed prompt tok/s")
     run.add_argument("--tg-tok-s", type=float, default=None, help="observed generation tok/s")
+    run.add_argument("--policy", metavar="FILE", default=None, help="TOML policy file")
+    run.add_argument(
+        "--receipt-out",
+        metavar="PATH",
+        default=None,
+        help="write proof-carrying receipt (JSON/.jsonl)",
+    )
 
     doctor = sub.add_parser("doctor", help="check lease store health")
     _add_store_args(doctor)
@@ -698,11 +1016,25 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=11490)
     serve.add_argument("--topology", metavar="FILE")
     _add_store_args(serve)
+    serve.add_argument("--policy", metavar="FILE", default=None, help="TOML policy file")
     serve.add_argument(
         "--allow-non-loopback",
         action="store_true",
         help="explicitly allow binding a non-loopback address",
     )
+
+    verify_receipt = sub.add_parser(
+        "verify-receipt", help="verify receipt hash, signature and chain"
+    )
+    verify_receipt.add_argument("path", help="receipt JSON file or JSONL receipt log")
+    verify_receipt.add_argument("--json", action="store_true")
+
+    replay = sub.add_parser(
+        "replay", help="replay a receipt against current scheduler/policy (offline drift diff)"
+    )
+    replay.add_argument("receipt_path", help="receipt JSON file")
+    replay.add_argument("--policy", metavar="FILE", default=None, help="current TOML policy file")
+    replay.add_argument("--json", action="store_true")
     return parser
 
 
@@ -718,6 +1050,8 @@ _HANDLERS = {
     "demo": _cmd_demo,
     "explain": _cmd_explain,
     "simulate": _cmd_simulate,
+    "verify-receipt": _cmd_verify_receipt,
+    "replay": _cmd_replay,
     "serve": _cmd_serve,
 }
 

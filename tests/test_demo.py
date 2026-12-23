@@ -16,7 +16,14 @@ def test_run_demo_all_scenarios_pass() -> None:
     assert report["ok"] is True
     assert report["topology"] == "synthetic"
     steps = {step["name"]: step for step in report["steps"]}
-    assert set(steps) == {"fp8-rejection", "image-gguf-safe", "agent-64k", "moe-ram-offload"}
+    assert set(steps) == {
+        "fp8-rejection",
+        "image-gguf-safe",
+        "agent-64k",
+        "moe-ram-offload",
+        "policy-remote-endpoint-denied",
+        "receipt-chain-verified",
+    }
     assert all(step["passed"] for step in report["steps"])
 
     fp8 = steps["fp8-rejection"]
@@ -41,6 +48,20 @@ def test_run_demo_all_scenarios_pass() -> None:
     assert "AVX-512" in moe["receipt"]["cpu_offload_note"]
     assert "--n-cpu-moe" in moe["command"]["argv"]
     assert any("AVX-512" in warning for warning in moe["command"]["warnings"])
+
+    policy_step = steps["policy-remote-endpoint-denied"]
+    assert policy_step["receipt"] is None and policy_step["command"] is None
+    decision = policy_step["extra"]["policy_decision"]
+    assert decision["allowed"] is False
+    assert any(violation["rule"] == "privacy_tier" for violation in decision["violations"])
+    assert any("local_only" in violation["message"] for violation in decision["violations"])
+
+    chain_step = steps["receipt-chain-verified"]
+    assert chain_step["receipt"] is None
+    assert chain_step["extra"]["chain_valid"] is True
+    assert chain_step["extra"]["receipts_checked"] == 2
+    assert chain_step["extra"]["signatures_verified"] == 2
+    assert chain_step["extra"]["errors"] == []
     json.dumps(report)
 
 
@@ -54,10 +75,12 @@ def test_synthetic_topology_has_no_pci_bdf_or_real_ids() -> None:
 
 def test_format_demo_contains_expected_sections() -> None:
     text = format_demo(run_demo())
-    assert text.count("[PASS]") == 4
+    assert text.count("[PASS]") == 6
     assert "identifiers are synthetic" in text
     assert "ALL SCENARIOS PASS" in text
     assert "AVX-512" in text
+    assert "policy-remote-endpoint-denied" in text
+    assert "receipt-chain-verified" in text
 
 
 def test_cli_demo_success_and_no_files(
@@ -76,7 +99,7 @@ def test_cli_demo_success_and_no_files(
     assert code == 0
     payload = json.loads(captured.out)
     assert payload["ok"] is True
-    assert len(payload["steps"]) == 4
+    assert len(payload["steps"]) == 6
 
 
 def test_cli_demo_never_probes_live_hardware(

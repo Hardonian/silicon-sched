@@ -1,0 +1,572 @@
+"""Proof-carrying execution receipts (S20).
+
+Canonical, hash-chained, optionally HMAC-signed JSON receipts. Receipts never
+contain raw GPU UUIDs, PCI BDFs, hostnames, home paths, prompts, or signing
+keys: devices are recorded as stable synthetic ``dev-<8hex>`` aliases and
+topology is stored masked.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .canonical import (
+    canonical_json,
+    sanitize_argv,
+    sanitize_data,
+    sanitize_string,
+    sha256_hex,
+    stable_alias,
+)
+from .explain import compute_vram_budget
+from .models import PlacementReceipt, Topology, Workload
+from .policy import PolicyDecision
+
+SCHEMA_VERSION = "1.0"
+RECEIPT_KEY_ENV = "SILICON_SCHED_RECEIPT_KEY"
+SIGNATURE_ALG = "hmac-sha256"
+NO_POLICY_HASH = sha256_hex(canonical_json({"policy": "none"}))
+ENGINES = ("llama", "sdcli")
+REQUIRED_FIELDS = (
+    "schema_version",
+    "receipt_id",
+    "timestamp_utc",
+    "prev_receipt_hash",
+    "policy_hash",
+    "policy_decision",
+    "topology_hash",
+    "topology_masked",
+    "workload",
+    "workload_preset",
+    "engine",
+    "emitted_argv",
+    "placement_summary",
+    "lease_pre_hash",
+    "lease_post_hash",
+    "exit_code",
+    "duration_s",
+    "receipt_hash",
+)
+
+
+class ReceiptError(ValueError):
+    """Invalid receipt data or log state."""
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyResult:
+    ok: bool
+    receipts_checked: int
+    signatures_verified: int
+    first_hash: str | None
+    last_hash: str | None
+    errors: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "receipts_checked": self.receipts_checked,
+            "signatures_verified": self.signatures_verified,
+            "first_hash": self.first_hash,
+            "last_hash": self.last_hash,
+            "errors": list(self.errors),
+        }
+
+
+def _utc_now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def masked_topology_record(topology: Topology) -> dict[str, Any]:
+    """Masked, replayable topology document (aliases only, PCI hidden)."""
+    aliases = {gpu.uuid: stable_alias(gpu.uuid) for gpu in topology.gpus}
+    gpus: list[dict[str, Any]] = []
+    for gpu in sorted(topology.gpus, key=lambda item: item.uuid):
+        record = gpu.to_dict()
+        record["uuid"] = aliases[gpu.uuid]
+        record["pci_bus_id"] = "masked"
+        gpus.append(record)
+    p2p: dict[str, str] = {}
+    for key in sorted(topology.p2p_matrix):
+        first, second = key.split("|", 1)
+        aliased_pair = sorted([aliases.get(first, first), aliases.get(second, second)])
+        p2p[f"{aliased_pair[0]}|{aliased_pair[1]}"] = topology.p2p_matrix[key]
+    return {
+        "gpus": gpus,
+        "host": topology.host.to_dict(),
+        "p2p_matrix": dict(sorted(p2p.items())),
+        "timestamp": topology.timestamp,
+    }
+
+
+def topology_from_masked_record(record: Mapping[str, Any]) -> Topology:
+    return Topology.from_dict(record)
+
+
+def topology_hash(topology: Topology) -> str:
+    return sha256_hex(canonical_json(masked_topology_record(topology)))
+
+
+def _summary_score_lookup(receipt: PlacementReceipt) -> dict[str, float]:
+    scores: dict[str, float] = {}
+    for entry in receipt.score_breakdown:
+        uuid_value = entry.get("uuid")
+        score = entry.get("score")
+        if isinstance(uuid_value, str) and isinstance(score, int | float):
+            scores[uuid_value] = float(score)
+    return scores
+
+
+def build_placement_summary(
+    topology: Topology,
+    workload: Workload,
+    receipt: PlacementReceipt,
+    *,
+    warnings: Sequence[str] = (),
+    vram_budget: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    aliases = {gpu.uuid: stable_alias(gpu.uuid) for gpu in topology.gpus}
+    scores = _summary_score_lookup(receipt)
+    selected_devices: list[dict[str, Any]] = []
+    selected_aliases: list[str] = []
+    for uuid_value in receipt.selected_uuids:
+        gpu = topology.gpu(uuid_value)
+        if gpu is None:
+            continue
+        alias = aliases[uuid_value]
+        selected_aliases.append(alias)
+        selected_devices.append(
+            {
+                "alias": alias,
+                "name": gpu.name,
+                "vendor": gpu.vendor,
+                "compute_cap": gpu.compute_cap,
+                "score": scores.get(uuid_value),
+            }
+        )
+    breakdown: list[dict[str, Any]] = []
+    for entry in receipt.score_breakdown:
+        clean = sanitize_data(dict(entry))
+        raw_uuid = entry.get("uuid")
+        if isinstance(raw_uuid, str):
+            clean["uuid"] = aliases.get(raw_uuid, stable_alias(raw_uuid))
+        breakdown.append(clean)
+    rejected: list[dict[str, Any]] = []
+    for entry in receipt.rejected_candidates:
+        clean = sanitize_data(dict(entry))
+        raw_uuid = entry.get("uuid")
+        if isinstance(raw_uuid, str):
+            clean["uuid"] = aliases.get(raw_uuid, stable_alias(raw_uuid))
+        rejected.append(clean)
+    budget = (
+        dict(vram_budget)
+        if vram_budget is not None
+        else compute_vram_budget(workload, topology, receipt.selected_uuids)
+    )
+    return {
+        "ok": receipt.ok,
+        "mode": receipt.mode,
+        "selected_devices": selected_devices,
+        "selected_aliases": selected_aliases,
+        "cuda_visible_aliases": selected_aliases,
+        "layer_split_ratios": list(receipt.layer_split_ratios),
+        "estimated_peak_vram_mib": receipt.estimated_peak_vram_mib,
+        "thermal_margin_c": receipt.thermal_margin_c,
+        "cpu_offload_recommended": receipt.cpu_offload_recommended,
+        "cpu_offload_note": sanitize_string(receipt.cpu_offload_note),
+        "vram_budget": budget,
+        "warnings": [sanitize_string(str(warning)) for warning in warnings],
+        "score_breakdown": breakdown,
+        "rejected_candidates": rejected,
+        "advice": sanitize_string(receipt.advice),
+    }
+
+
+def compute_receipt_hash(receipt: Mapping[str, Any]) -> str:
+    body = {
+        key: value for key, value in receipt.items() if key not in ("receipt_hash", "signature")
+    }
+    return sha256_hex(canonical_json(body))
+
+
+def compute_signature(receipt: Mapping[str, Any], key: str) -> str:
+    body = {key_name: value for key_name, value in receipt.items() if key_name != "signature"}
+    return hmac.new(
+        key.encode("utf-8"), canonical_json(body).encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def signing_key_from_env(env_var: str = RECEIPT_KEY_ENV) -> str | None:
+    value = os.environ.get(env_var)
+    return value if value else None
+
+
+def sign_receipt(receipt: Mapping[str, Any], key: str) -> dict[str, Any]:
+    signed = dict(receipt)
+    signed["signature"] = {"alg": SIGNATURE_ALG, "value": compute_signature(signed, key)}
+    return signed
+
+
+def build_receipt(
+    *,
+    topology: Topology,
+    workload: Workload,
+    receipt: PlacementReceipt,
+    engine: str,
+    emitted_argv: Sequence[str] = (),
+    policy_decision: PolicyDecision | None = None,
+    warnings: Sequence[str] = (),
+    lease_pre_hash: str | None = None,
+    lease_post_hash: str | None = None,
+    exit_code: int = 0,
+    duration_s: float = 0.0,
+    timestamp_utc: str | None = None,
+    receipt_id: str | None = None,
+    prev_receipt_hash: str | None = None,
+    vram_budget: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a complete, hashed receipt document (unsigned until signing)."""
+    if engine not in ENGINES:
+        raise ReceiptError(f"engine must be one of {ENGINES}, got {engine!r}")
+    masked = masked_topology_record(topology)
+    decision = (
+        policy_decision.to_dict()
+        if policy_decision is not None
+        else {"allowed": True, "violations": [], "policy_hash": NO_POLICY_HASH}
+    )
+    doc: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "receipt_id": receipt_id or f"rcpt-{uuid.uuid4().hex[:16]}",
+        "timestamp_utc": timestamp_utc or _utc_now(),
+        "prev_receipt_hash": prev_receipt_hash,
+        "policy_hash": str(decision["policy_hash"]),
+        "policy_decision": sanitize_data(decision),
+        "topology_hash": sha256_hex(canonical_json(masked)),
+        "topology_masked": masked,
+        "workload": sanitize_data(workload.to_dict()),
+        "workload_preset": workload.id,
+        "engine": engine,
+        "emitted_argv": sanitize_argv(emitted_argv),
+        "placement_summary": build_placement_summary(
+            topology,
+            workload,
+            receipt,
+            warnings=warnings,
+            vram_budget=vram_budget,
+        ),
+        "lease_pre_hash": lease_pre_hash,
+        "lease_post_hash": lease_post_hash,
+        "exit_code": int(exit_code),
+        "duration_s": round(float(duration_s), 3),
+    }
+    doc["receipt_hash"] = compute_receipt_hash(doc)
+    return doc
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    tmp_path = path.with_name(tmp_name)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    with contextlib.suppress(OSError):
+        dir_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+def write_receipt_file(
+    path: str | Path,
+    receipt: Mapping[str, Any],
+    *,
+    key: str | None = None,
+    env_var: str = RECEIPT_KEY_ENV,
+) -> dict[str, Any]:
+    """Write one receipt as a single JSON document (0600, atomic replace)."""
+    data = dict(receipt)
+    data["receipt_hash"] = compute_receipt_hash(data)
+    signing_key = key if key is not None else signing_key_from_env(env_var)
+    if signing_key is not None and not data.get("signature"):
+        data = sign_receipt(data, signing_key)
+    missing = [field for field in REQUIRED_FIELDS if field not in data]
+    if missing:
+        raise ReceiptError(f"receipt missing required field(s): {', '.join(missing)}")
+    _atomic_write_text(Path(path), canonical_json(data) + "\n")
+    return data
+
+
+class ReceiptLog:
+    """Append-only JSONL receipt log with hash chaining, locking and 0600 mode."""
+
+    def __init__(self, path: str | Path, *, key_env: str = RECEIPT_KEY_ENV) -> None:
+        self.path = Path(path)
+        self.lock_path = self.path.with_name(f"{self.path.name}.lock")
+        self.key_env = key_env
+
+    def read_receipts(self) -> list[dict[str, Any]]:
+        return _parse_log_file(self.path)
+
+    def append(
+        self,
+        receipt: Mapping[str, Any],
+        *,
+        signing_key: str | None = None,
+    ) -> dict[str, Any]:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            import fcntl
+
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            existing = _parse_log_file(self.path)
+            prev_hash: str | None = None
+            if existing:
+                expected_prev: str | None = None
+                for index, item in enumerate(existing):
+                    stored = item.get("receipt_hash")
+                    computed = compute_receipt_hash(item)
+                    if not isinstance(stored, str) or not hmac.compare_digest(stored, computed):
+                        raise ReceiptError(
+                            "existing receipt log is corrupt or tampered at line "
+                            f"{index + 1} (hash mismatch)"
+                        )
+                    prev_value = item.get("prev_receipt_hash")
+                    if index == 0:
+                        if prev_value is not None:
+                            raise ReceiptError(
+                                "existing receipt log is corrupt or tampered at line 1 "
+                                "(first receipt has non-null prev_receipt_hash)"
+                            )
+                    elif prev_value != expected_prev:
+                        raise ReceiptError(
+                            "existing receipt log is corrupt or tampered at line "
+                            f"{index + 1} (broken chain)"
+                        )
+                    expected_prev = computed
+                prev_hash = str(existing[-1]["receipt_hash"])
+            data = dict(receipt)
+            data.setdefault("schema_version", SCHEMA_VERSION)
+            data["prev_receipt_hash"] = prev_hash
+            data.pop("signature", None)
+            data["receipt_hash"] = compute_receipt_hash(data)
+            signing_key_effective = (
+                signing_key if signing_key is not None else signing_key_from_env(self.key_env)
+            )
+            if signing_key_effective is not None:
+                data = sign_receipt(data, signing_key_effective)
+            missing = [field for field in REQUIRED_FIELDS if field not in data]
+            if missing:
+                raise ReceiptError(f"receipt missing required field(s): {', '.join(missing)}")
+            existing_text = self.path.read_text(encoding="utf-8") if self.path.exists() else ""
+            if existing_text and not existing_text.endswith("\n"):
+                existing_text += "\n"
+            new_text = existing_text + canonical_json(data) + "\n"
+            _atomic_write_text(self.path, new_text)
+            return data
+        finally:
+            os.close(lock_fd)
+
+
+def _parse_log_file(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ReceiptError(f"cannot read receipt log: {exc}") from exc
+    receipts: list[dict[str, Any]] = []
+    for index, line in enumerate(raw.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ReceiptError(f"receipt log line {index} is invalid JSON: {exc}") from exc
+        if not isinstance(item, dict):
+            raise ReceiptError(f"receipt log line {index} is not a JSON object")
+        receipts.append(item)
+    return receipts
+
+
+def verify_receipts(
+    receipts: Sequence[Mapping[str, Any]],
+    *,
+    key: str | None = None,
+    require_first_prev_none: bool = True,
+) -> VerifyResult:
+    """Verify canonical hashes, signatures and hash-chain continuity."""
+    errors: list[str] = []
+    checked = 0
+    signatures_verified = 0
+    first_hash: str | None = None
+    last_hash: str | None = None
+    expected_prev: str | None = None
+    for index, item in enumerate(receipts):
+        checked += 1
+        if not isinstance(item, Mapping):
+            errors.append(f"receipt {index}: not a JSON object")
+            continue
+        if item.get("schema_version") != SCHEMA_VERSION:
+            errors.append(
+                f"receipt {index}: unsupported schema_version {item.get('schema_version')!r}"
+            )
+        missing = [field for field in REQUIRED_FIELDS if field not in item]
+        if missing:
+            errors.append(f"receipt {index}: missing required field(s): {', '.join(missing)}")
+        stored = item.get("receipt_hash")
+        computed = compute_receipt_hash(dict(item))
+        if not isinstance(stored, str) or len(stored) != 64:
+            errors.append(f"receipt {index}: receipt_hash missing or malformed")
+        elif not hmac.compare_digest(stored, computed):
+            errors.append(f"receipt {index}: receipt_hash mismatch (tampered content)")
+        prev_value = item.get("prev_receipt_hash")
+        if index == 0:
+            if require_first_prev_none and prev_value is not None:
+                errors.append(
+                    f"receipt {index}: prev_receipt_hash must be null for the first receipt"
+                )
+        elif prev_value != expected_prev:
+            errors.append(
+                f"receipt {index}: broken hash chain (prev_receipt_hash does not match previous receipt)"
+            )
+        expected_prev = computed
+        signature = item.get("signature")
+        if signature is not None:
+            if (
+                not isinstance(signature, Mapping)
+                or signature.get("alg") != SIGNATURE_ALG
+                or not isinstance(signature.get("value"), str)
+            ):
+                errors.append(f"receipt {index}: malformed signature field")
+            elif key is None:
+                errors.append(
+                    f"receipt {index}: signature present but no verification key available"
+                )
+            else:
+                expected_sig = compute_signature(dict(item), key)
+                if not hmac.compare_digest(str(signature.get("value")), expected_sig):
+                    errors.append(f"receipt {index}: HMAC signature mismatch")
+                else:
+                    signatures_verified += 1
+        if first_hash is None and isinstance(stored, str):
+            first_hash = stored
+        last_hash = computed
+    if checked == 0:
+        errors.append("no receipts found")
+    return VerifyResult(
+        ok=not errors,
+        receipts_checked=checked,
+        signatures_verified=signatures_verified,
+        first_hash=first_hash,
+        last_hash=last_hash,
+        errors=tuple(errors),
+    )
+
+
+def verify_receipt_file(
+    path: str | Path,
+    *,
+    key: str | None = None,
+    key_env: str = RECEIPT_KEY_ENV,
+) -> VerifyResult:
+    """Verify a single JSON receipt file or a JSONL receipt log."""
+    receipt_path = Path(path)
+    raw_text = receipt_path.read_text(encoding="utf-8")
+    effective_key = key if key is not None else signing_key_from_env(key_env)
+    stripped = raw_text.strip()
+    if not stripped:
+        return VerifyResult(
+            ok=False,
+            receipts_checked=0,
+            signatures_verified=0,
+            first_hash=None,
+            last_hash=None,
+            errors=("no receipts found",),
+        )
+    receipts: list[Mapping[str, Any]] = []
+    parse_errors: list[str] = []
+    try:
+        single = json.loads(stripped)
+    except json.JSONDecodeError:
+        for index, line in enumerate(raw_text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError as exc:
+                parse_errors.append(f"receipt {index}: invalid JSON ({exc.msg})")
+                continue
+            if not isinstance(item, Mapping):
+                parse_errors.append(f"receipt {index}: not a JSON object")
+                continue
+            receipts.append(item)
+        if parse_errors:
+            return VerifyResult(
+                ok=False,
+                receipts_checked=len(receipts) + len(parse_errors),
+                signatures_verified=0,
+                first_hash=None,
+                last_hash=None,
+                errors=tuple(parse_errors),
+            )
+        return verify_receipts(receipts, key=effective_key, require_first_prev_none=True)
+    if isinstance(single, Mapping):
+        return verify_receipts(
+            [single],
+            key=effective_key,
+            require_first_prev_none=receipt_path.suffix == ".jsonl",
+        )
+    if isinstance(single, list):
+        items = [entry for entry in single if isinstance(entry, Mapping)]
+        if len(items) != len(single):
+            return VerifyResult(
+                ok=False,
+                receipts_checked=len(single),
+                signatures_verified=0,
+                first_hash=None,
+                last_hash=None,
+                errors=("receipt list contains non-object entries",),
+            )
+        return verify_receipts(items, key=effective_key, require_first_prev_none=True)
+    return VerifyResult(
+        ok=False,
+        receipts_checked=1,
+        signatures_verified=0,
+        first_hash=None,
+        last_hash=None,
+        errors=("receipt must be a JSON object or JSONL log",),
+    )
+
+
+def lease_state_hash(store_path: str | Path) -> str:
+    """Opaque hash of the lease store file state (safe to record in receipts)."""
+    path = Path(store_path)
+    if not path.exists():
+        return sha256_hex(b"")
+    try:
+        return sha256_hex(path.read_bytes())
+    except OSError:
+        return sha256_hex(b"")

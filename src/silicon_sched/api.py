@@ -33,7 +33,9 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .lease import LeaseError, LeaseManager
 from .models import PlacementReceipt, Topology, Workload
+from .policy import Policy, evaluate_policy
 from .profiles import get_preset
+from .receipts import NO_POLICY_HASH, signing_key_from_env, verify_receipts
 from .scheduler import DEFAULT_HORIZON_MIN, plan_placement
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
@@ -53,6 +55,7 @@ class ApiContext:
     topology: Topology
     manager: LeaseManager
     horizon_min: float = DEFAULT_HORIZON_MIN
+    policy: Policy | None = None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -112,8 +115,16 @@ class _Handler(BaseHTTPRequestHandler):
     def _plan_payload(self, workload: Workload) -> dict[str, Any]:
         receipt = self._plan_receipt(workload)
         payload = receipt.to_dict()
-        payload["ok"] = receipt.ok
-        payload["exit_code"] = EXIT_OK if receipt.ok else EXIT_REJECTED
+        if self.ctx.policy is not None:
+            decision = evaluate_policy(self.ctx.policy, self.ctx.topology, workload, receipt)
+            payload["policy_decision"] = decision.to_dict()
+            payload["policy_hash"] = decision.policy_hash
+            payload["placement_ok"] = receipt.ok
+            payload["ok"] = receipt.ok and decision.allowed
+            payload["exit_code"] = EXIT_OK if payload["ok"] else EXIT_REJECTED
+        else:
+            payload["ok"] = receipt.ok
+            payload["exit_code"] = EXIT_OK if receipt.ok else EXIT_REJECTED
         return payload
 
     def do_GET(self) -> None:
@@ -148,6 +159,20 @@ class _Handler(BaseHTTPRequestHandler):
                 self._error(500, EXIT_STORE_ERROR, str(exc))
                 return
             self._respond(200, {"ok": True, **status})
+            return
+        if path == "/v1/policy":
+            policy = self.ctx.policy
+            if policy is None:
+                self._respond(200, {"ok": True, "policy_hash": NO_POLICY_HASH, "policy": None})
+            else:
+                self._respond(
+                    200,
+                    {
+                        "ok": True,
+                        "policy_hash": policy.policy_hash(),
+                        "policy": policy.to_document(),
+                    },
+                )
             return
         if path == "/v1/plan":
             try:
@@ -190,7 +215,7 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             raise _InputError(f"invalid workload: {exc}") from exc
 
-    def _workload_from_body(self) -> Workload:
+    def _read_json_body(self) -> Any:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
@@ -199,9 +224,12 @@ class _Handler(BaseHTTPRequestHandler):
             raise _InputError(f"body must be 1..{MAX_BODY_BYTES} bytes of JSON")
         raw = self.rfile.read(length)
         try:
-            data = json.loads(raw.decode("utf-8"))
+            return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise _InputError(f"invalid workload: {exc}") from exc
+            raise _InputError(f"invalid JSON: {exc}") from exc
+
+    def _workload_from_body(self) -> Workload:
+        data = self._read_json_body()
         if not isinstance(data, dict):
             raise _InputError("invalid workload: body must be a JSON object")
         try:
@@ -209,10 +237,40 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             raise _InputError(f"invalid workload: {exc}") from exc
 
+    def _verify_receipt_payload(self, body: Any) -> dict[str, Any]:
+        if isinstance(body, dict):
+            if "receipts" in body:
+                raw_receipts = body["receipts"]
+                if not isinstance(raw_receipts, list) or not raw_receipts:
+                    raise _InputError("receipts must be a non-empty list of receipt objects")
+                receipts = raw_receipts
+            else:
+                receipts = [body]
+        elif isinstance(body, list) and body:
+            receipts = body
+        else:
+            raise _InputError(
+                'body must be a receipt object, a receipts list, or {"receipts": [...]}'
+            )
+        result = verify_receipts(receipts, key=signing_key_from_env())
+        payload = result.to_dict()
+        payload["valid"] = result.ok
+        payload["exit_code"] = EXIT_OK if result.ok else EXIT_REJECTED
+        return payload
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path.rstrip("/") or "/"
-        if path not in ("/plan", "/v1/plan"):
+        if path not in ("/plan", "/v1/plan", "/v1/verify-receipt"):
             self._error(404, EXIT_INPUT_ERROR, f"not found: {path}")
+            return
+        if path == "/v1/verify-receipt":
+            try:
+                body = self._read_json_body()
+                payload = self._verify_receipt_payload(body)
+            except _InputError as exc:
+                self._error(400, EXIT_INPUT_ERROR, str(exc))
+                return
+            self._respond(200, payload)
             return
         try:
             workload = self._workload_from_body()
@@ -249,6 +307,7 @@ def make_server(
     *,
     allow_non_loopback: bool = False,
     horizon_min: float = DEFAULT_HORIZON_MIN,
+    policy: Policy | None = None,
 ) -> ThreadingHTTPServer:
     """Create a loopback-only HTTP server; refuses non-loopback hosts by default."""
     if host not in LOOPBACK_HOSTS and not allow_non_loopback:
@@ -256,7 +315,7 @@ def make_server(
             f"refusing to bind non-loopback host {host!r}; "
             "pass allow_non_loopback=True (--allow-non-loopback) to override explicitly"
         )
-    ctx = ApiContext(topology=topology, manager=manager, horizon_min=horizon_min)
+    ctx = ApiContext(topology=topology, manager=manager, horizon_min=horizon_min, policy=policy)
     handler_cls: type[BaseHTTPRequestHandler] = type(
         "SiliconSchedHandler", (_Handler,), {"ctx": ctx}
     )

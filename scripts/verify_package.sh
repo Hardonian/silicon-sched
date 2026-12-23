@@ -48,6 +48,28 @@ fi
   DEMO_OUT="$("$VENV/bin/silicon-sched" demo)"
   printf '%s\n' "$DEMO_OUT" | tail -n 1 | grep -q "ALL SCENARIOS PASS"
   echo "smoke: demo ok"
+  "$VENV/bin/python" - <<'PY'
+from silicon_sched.demo import synthetic_topology
+from silicon_sched.profiles import get_preset
+from silicon_sched.receipts import build_receipt, write_receipt_file
+from silicon_sched.scheduler import plan_placement
+
+topology = synthetic_topology()
+workload = get_preset("image-gguf-safe")
+placement = plan_placement(topology, workload)
+receipt = build_receipt(
+    topology=topology,
+    workload=workload,
+    receipt=placement,
+    engine="llama",
+    timestamp_utc="2026-01-01T00:00:00Z",
+    receipt_id="rcpt-smoke-0001",
+)
+write_receipt_file("smoke-receipt.json", receipt)
+PY
+  "$VENV/bin/silicon-sched" verify-receipt smoke-receipt.json --json \
+    | grep -q '"ok": true'
+  echo "smoke: verify-receipt ok"
 )
 
 echo "PACKAGE SMOKE PASS (wheel=$(basename "$WHEEL"), sdist=$(basename "$SDIST"))"

@@ -60,6 +60,26 @@ jobs:
           "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" --help >/dev/null
           "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" --version
           "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" demo
+          "$RUNNER_TEMP/smoke-venv/bin/python" - <<'PY'
+          from silicon_sched.demo import synthetic_topology
+          from silicon_sched.profiles import get_preset
+          from silicon_sched.receipts import build_receipt, write_receipt_file
+          from silicon_sched.scheduler import plan_placement
+
+          topology = synthetic_topology()
+          workload = get_preset("image-gguf-safe")
+          placement = plan_placement(topology, workload)
+          receipt = build_receipt(
+              topology=topology,
+              workload=workload,
+              receipt=placement,
+              engine="llama",
+              timestamp_utc="2026-01-01T00:00:00Z",
+              receipt_id="rcpt-smoke-0001",
+          )
+          write_receipt_file("smoke-receipt.json", receipt)
+          PY
+          "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" verify-receipt smoke-receipt.json
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
