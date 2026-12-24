@@ -36,6 +36,9 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
 | `lease.py` | File-backed lease store: `flock` with inode verification, shared reader locks, atomic `0600` writes, boot-id + PID start-time identity, monotonic TTL, fencing epochs, bounded cooldown markers that admission actually reads. |
 | `runner.py` | Supervised process runner: lease, allowlisted env, device-visibility vars, new session + PDEATHSIG, cgroup containment scope, pidfd/process-group kill with PGID + scope verification, fail-closed telemetry, slope trip, lease-loss handling. |
 | `containment.py` | cgroup v2 containment: capability detection (`systemd --user` / delegated `cgroupfs` / `none`), transient service-unit argv with env trampoline, cgroupfs scope lifecycle (`cgroup.kill`), scope refs, stale-scope liveness and termination. |
+| `gguf.py` | GGUF v2/v3 header/metadata/tensor-info parser (no tensor data, bounded reads, fail closed), ggml type bits-per-weight, model-aware VRAM budget (weights + KV + compute + context overhead), `Workload` derivation. |
+| `calibration.py` | Local observed-peak calibration state (versioned 0600 atomic JSON): merge peaks per workload, apply `max(derived, observed × 1.10)` to GGUF plans. |
+| `engine_probe.py` | Engine binary probing (`--version`/`--help`, hard timeout), advertised-flag parsing, SHA-256 keyed capability cache, doctor report. |
 | `receipts.py` | Tamper-evident signed audit log: schema 1.1, hash chain, `seq`, `key_id`, `fencing_epoch`, HMAC-SHA256, `O_APPEND` log, verification with `authenticated`, truncation anchors. |
 | `policy.py` | Deterministic TOML policy gate (pre-exec lint): `local_only` (argv + repo flags + env), `allowed_model_roots` for every model path in argv, precision/thermal/offload rules, `deny_by_default` + `allowed_engines` + `allowed_flags`. |
 | `api.py` | Hardened loopback-only `http.server`: timeouts, body limit, content-type, concurrency semaphore, `Host`/`Origin` validation, masking, re-probing topology cache, JSON request logs. |
@@ -240,6 +243,39 @@ cooldown file.**
   `VerifyResult` distinguishes `ok` from `authenticated`.
 - Receipts are self-attested. Same-host HMAC is not proof against root or a
   compromised host; Ed25519 off-host signing is roadmap.
+
+### 11. Model physics, calibration and engine capabilities (v0.7)
+
+- **GGUF parsing** reads only the header, metadata table and tensor-info table
+  (strings bounded to 16 MiB, counts capped, arrays capped, rank ≤ 8); it never
+  reads tensor data and never executes model content. GGUF v2/v3 only;
+  unknown metadata value types or ggml tensor types and missing required keys
+  (`general.architecture`, `block_count`, `embedding_length`,
+  `attention.head_count`) fail closed.
+- **Weights** = sum over tensors of `ceil(numel × bpw / 8)` using the ggml type
+  table. **KV cache** = `ceil(layers × kv_heads × head_dim × ctx × (k_bits +
+  v_bits) / 8)`. **Compute buffer** = `max(256 MiB, ceil(5% × (weights + KV)))`
+  unless overridden. **Context overhead** = `384 + 256 × (visible_gpus − 1)`
+  MiB, explicitly a conservative allowance, not a measured per-driver value.
+  `head_dim` comes from `attention.key_length` or `embedding_length /
+  head_count` (must divide exactly).
+- **`workload_from_gguf`** maps the budget into the existing `Workload` model
+  (`vram_required_mib = total`, `kv_cache_vram_mib`, `compute_buffer_mib`,
+  ctx/cache types, `moe_hybrid` when `expert_count > 0`, `allow_cpu_offload`
+  only when explicitly requested for MoE). `plan`/`explain --from-gguf` run
+  the normal scheduler + policy path unchanged.
+- **Calibration state** (`calibration.json`) is versioned (`1`), per-workload
+  `{observed_peak_vram_mib, samples}`, merged by max peak + summed samples and
+  written atomically (`0600` temp, fsync, replace). `plan --from-gguf` applies
+  `max(derived, ceil(peak × 1.10))`; corrupt state fails closed.
+- **Engine probing** hashes the resolved binary (SHA-256), runs `--version` and
+  `--help` with a hard timeout, extracts long/short flag tokens from help text,
+  caches `{name, version, flags, probed_at}` under the SHA-256 key (`0600`
+  atomic cache), and returns the flags to `codegen.generate_command`. The
+  codegen filter groups flag/value pairs, aliases `-m`/`--model`, drops
+  unadvertised optional flags with a warning, and refuses when a required
+  flag is missing. `doctor --engines` only runs `--version` and reports cache
+  state.
 
 ## Exit codes (CLI)
 

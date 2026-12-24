@@ -7,14 +7,16 @@ memory physics, engine-native supervision, and a verifiable audit trail.
 **Not:** a cluster scheduler, a model server, a multi-tenant cloud platform, or
 a security boundary against root.
 
-Current state: v0.6.0 (single-host placement planner + lease-managed supervised
-launcher with cgroup v2 containment and stale-scope fencing; stdlib runtime,
+Current state: v0.7.0 (single-host placement planner + lease-managed supervised
+launcher with cgroup v2 containment, stale-scope fencing, GGUF-derived VRAM
+budgets, calibration state and engine capability probing; stdlib runtime,
 NVIDIA capability matrix, hardened loopback API, signed audit log). Known P1
-gaps from the v0.4.0 red-team audit are the spine of this roadmap: model
-introspection, queue semantics, engine probing, off-host signatures.
+gaps from the v0.4.0 red-team audit are the spine of this roadmap: queue
+semantics, serving adapters, off-host signatures.
 
-Status: **v0.6.0 shipped** (containment & identity). Next cut: v0.7.0 (model
-physics: GGUF parser + budget model + engine probe cache).
+Status: **v0.7.0 shipped** (model physics). Next cut: v0.8.0 (queue, policy v2,
+serving adapters: llama-server health/port allocation, vLLM/ComfyUI adapters,
+HTTP freeze/unix-socket decision).
 
 ## Strategy
 

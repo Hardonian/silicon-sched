@@ -132,6 +132,64 @@ def _dedupe(reasons: list[str], fallback: str) -> tuple[str, ...]:
     return tuple(deduped)
 
 
+_BOOL_FLAGS = frozenset({"--cpu-moe"})
+_FLAG_ALIASES: dict[str, tuple[str, ...]] = {"-m": ("--model",), "--model": ("-m",)}
+_REQUIRED_LLAMA_FLAGS = ("-m", "--ctx-size", "--n-gpu-layers")
+_REQUIRED_SDCLI_FLAGS = ("-m", "--width", "--height", "--steps", "--cfg-scale", "-o")
+
+
+def _flag_groups(tokens: Sequence[str]) -> list[tuple[str | None, tuple[str, ...]]]:
+    groups: list[tuple[str | None, tuple[str, ...]]] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.startswith("-") and token != "-":
+            flag = token.split("=", 1)[0]
+            if "=" in token or flag in _BOOL_FLAGS:
+                groups.append((flag, (token,)))
+                index += 1
+                continue
+            if index + 1 < len(tokens) and not tokens[index + 1].startswith("-"):
+                groups.append((flag, (token, tokens[index + 1])))
+                index += 2
+            else:
+                groups.append((flag, (token,)))
+                index += 1
+            continue
+        groups.append((None, (token,)))
+        index += 1
+    return groups
+
+
+def _flag_supported(flag: str, supported: frozenset[str]) -> bool:
+    if flag in supported:
+        return True
+    return any(alias in supported for alias in _FLAG_ALIASES.get(flag, ()))
+
+
+def _apply_supported_flags(
+    argv: Sequence[str],
+    supported_flags: frozenset[str],
+    required_flags: Sequence[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Drop flags the engine binary does not advertise; report missing required flags."""
+    kept: list[str] = []
+    dropped: list[str] = []
+    missing: list[str] = []
+    for flag, tokens in _flag_groups(argv):
+        if flag is None:
+            kept.extend(tokens)
+            continue
+        if _flag_supported(flag, supported_flags):
+            kept.extend(tokens)
+            continue
+        if flag in required_flags:
+            missing.append(flag)
+        else:
+            dropped.append(flag)
+    return kept, dropped, missing
+
+
 def generate_command(
     receipt: PlacementReceipt,
     workload: Workload,
@@ -144,6 +202,7 @@ def generate_command(
     horizon_min: float = DEFAULT_HORIZON_MIN,
     engine: str = "llama",
     allow_mixed_vendor: bool = False,
+    supported_flags: frozenset[str] | None = None,
 ) -> CommandPlan:
     """Build an engine command for a placement receipt.
 
@@ -151,6 +210,8 @@ def generate_command(
     ``engine="sdcli"`` emits ``sd-cli`` flags for image workloads. Returns
     ``ok=False`` with ``refusal_reasons`` when the workload cannot run safely
     (rejected placement, unsupported precision/feature, unpermitted offload).
+    ``supported_flags`` (from a probed engine binary) filters out flags the
+    binary does not advertise and refuses when a required flag is missing.
     Invalid CLI-level arguments raise ``ValueError``.
     """
     if engine not in ENGINES:
@@ -162,6 +223,7 @@ def generate_command(
             topology,
             model_path=model_path,
             allow_mixed_vendor=allow_mixed_vendor,
+            supported_flags=supported_flags,
         )
     if binary not in BINARIES:
         raise ValueError(f"binary must be one of {BINARIES}, got {binary!r}")
@@ -292,6 +354,20 @@ def generate_command(
             "and VRAM as additive capacity."
         )
 
+    if supported_flags is not None:
+        argv, dropped, missing = _apply_supported_flags(
+            argv, supported_flags, _REQUIRED_LLAMA_FLAGS
+        )
+        if missing:
+            return refuse(
+                ["engine binary lacks required flag(s): " + ", ".join(sorted(set(missing)))]
+            )
+        if dropped:
+            warnings.append(
+                "omitted flags not advertised by the engine binary: "
+                + ", ".join(sorted(set(dropped)))
+            )
+
     argv_tuple = tuple(argv)
     return CommandPlan(
         ok=True,
@@ -314,6 +390,7 @@ def _generate_sdcli_command(
     *,
     model_path: str | None = None,
     allow_mixed_vendor: bool = False,
+    supported_flags: frozenset[str] | None = None,
 ) -> CommandPlan:
     """Emit ``sd-cli`` flags (stable-diffusion.cpp) for image workloads."""
     profile = _resolve_prompt_profile(workload)
@@ -387,6 +464,19 @@ def _generate_sdcli_command(
         "-o",
         workload.image_output,
     ]
+    if supported_flags is not None:
+        argv, dropped, missing = _apply_supported_flags(
+            argv, supported_flags, _REQUIRED_SDCLI_FLAGS
+        )
+        if missing:
+            return refuse(
+                ["engine binary lacks required flag(s): " + ", ".join(sorted(set(missing)))]
+            )
+        if dropped:
+            warnings.append(
+                "omitted flags not advertised by the engine binary: "
+                + ", ".join(sorted(set(dropped)))
+            )
     argv_tuple = tuple(argv)
     return CommandPlan(
         ok=True,

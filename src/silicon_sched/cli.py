@@ -27,12 +27,21 @@ from typing import Any, NoReturn
 
 from . import __version__
 from .api import LOOPBACK_HOSTS, make_server
+from .calibration import (
+    DEFAULT_CALIBRATION_PATH,
+    apply_calibration,
+    commit_calibration,
+    load_calibration,
+    observed_peaks,
+)
 from .capabilities import capability_warnings_for_gpus
 from .codegen import CommandPlan, generate_command
 from .config import Config, ConfigError, apply_config, load_config
 from .containment import BACKENDS, detect_capabilities
 from .demo import format_demo, run_demo
+from .engine_probe import EngineProbeError, doctor_engines, probe_engine
 from .explain import build_explanation, format_explanation
+from .gguf import budget_model, parse_gguf, workload_from_gguf
 from .lease import (
     DEFAULT_STORE_PATH,
     LeaseBusyError,
@@ -41,7 +50,7 @@ from .lease import (
     LeaseStoreError,
 )
 from .mini_yaml import MiniYamlError
-from .models import AdmissionDenied, PlacementReceipt, Topology, Workload
+from .models import KV_CACHE_TYPES, AdmissionDenied, PlacementReceipt, Topology, Workload
 from .policy import Policy, PolicyDecision, PolicyError, evaluate_policy, load_policy
 from .probe import ProbeError, load_topology, load_workload, probe_live, probe_live_outcome
 from .profiles import PRESET_NAMES, get_preset
@@ -206,6 +215,142 @@ def _resolve_workload(spec: str | None, config: Config | None = None) -> Workloa
     )
 
 
+def _add_gguf_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--from-gguf",
+        metavar="PATH",
+        default=None,
+        help="derive workload VRAM from a GGUF header (weights + KV + buffers); cannot be combined with WORKLOAD",
+    )
+    parser.add_argument(
+        "--ctx",
+        type=int,
+        default=None,
+        help="context length override for --from-gguf (default: model context_length)",
+    )
+    parser.add_argument(
+        "--cache-type-k",
+        choices=KV_CACHE_TYPES,
+        default="f16",
+        help="K cache type for --from-gguf (default: f16)",
+    )
+    parser.add_argument(
+        "--cache-type-v",
+        choices=KV_CACHE_TYPES,
+        default="f16",
+        help="V cache type for --from-gguf (default: f16)",
+    )
+    parser.add_argument(
+        "--workload-id",
+        default=None,
+        help="workload id for --from-gguf (default: gguf:<stem>)",
+    )
+    parser.add_argument(
+        "--compute-buffer-mib",
+        type=int,
+        default=None,
+        help="compute buffer override for --from-gguf (default: max(256, 5%% of weights+KV))",
+    )
+    parser.add_argument(
+        "--context-overhead-mib",
+        type=int,
+        default=None,
+        help="context overhead allowance for --from-gguf (default: 384 + 256 per extra GPU)",
+    )
+    parser.add_argument(
+        "--calibration",
+        metavar="PATH",
+        default=None,
+        help="calibration state file for --from-gguf (default: state dir calibration.json)",
+    )
+    parser.add_argument(
+        "--no-calibration",
+        action="store_true",
+        help="ignore calibration state for --from-gguf",
+    )
+    parser.add_argument(
+        "--allow-cpu-offload",
+        action="store_true",
+        help="allow CPU/RAM offload for a MoE GGUF workload",
+    )
+
+
+def _resolve_workload_with_model(
+    args: argparse.Namespace, config: Config | None
+) -> tuple[Workload, dict[str, Any] | None]:
+    """Resolve the workload, optionally deriving it from a GGUF header."""
+    from_gguf = getattr(args, "from_gguf", None)
+    if not from_gguf:
+        return _resolve_workload(args.workload, config), None
+    if args.workload is not None:
+        raise CliError("--from-gguf cannot be combined with a positional workload")
+    info = parse_gguf(from_gguf)
+    budget = budget_model(
+        info,
+        ctx=args.ctx,
+        cache_type_k=args.cache_type_k,
+        cache_type_v=args.cache_type_v,
+        compute_buffer_mib=args.compute_buffer_mib,
+        context_overhead_mib=args.context_overhead_mib,
+    )
+    workload = workload_from_gguf(
+        info,
+        budget,
+        workload_id=args.workload_id,
+        allow_cpu_offload=bool(args.allow_cpu_offload),
+    )
+    calibration_info: dict[str, Any] | None = None
+    if not bool(args.no_calibration):
+        cal_path = Path(args.calibration) if args.calibration else DEFAULT_CALIBRATION_PATH
+        if args.calibration and not cal_path.exists():
+            raise CliError(f"calibration state not found: {cal_path}")
+        entries = load_calibration(cal_path) if cal_path.exists() else {}
+        entry = entries.get(workload.id)
+        if entry is not None:
+            adjusted, calibration_info = apply_calibration(workload.vram_required_mib, entry)
+            if adjusted != workload.vram_required_mib:
+                workload = replace(workload, vram_required_mib=adjusted)
+    payload: dict[str, Any] = {
+        "model": info.to_dict(),
+        "vram_budget": budget.to_dict(),
+        "calibration": calibration_info,
+    }
+    return workload, payload
+
+
+def _print_model_summary(payload: Mapping[str, Any]) -> None:
+    info = payload.get("model")
+    if isinstance(info, Mapping):
+        print(
+            f"model: {info.get('name')} [{info.get('architecture')}, {info.get('quantization')}] "
+            f"layers={info.get('layers')} ctx={info.get('context_length')} "
+            f"heads={info.get('head_count')}/{info.get('head_count_kv')} "
+            f"weights={info.get('weights_mib')} MiB sha256={str(info.get('sha256'))[:12]}"
+        )
+    budget = payload.get("vram_budget")
+    if isinstance(budget, Mapping):
+        print(
+            f"budget: weights={budget.get('weights_mib')} MiB "
+            f"kv({budget.get('cache_type_k')}/{budget.get('cache_type_v')})="
+            f"{budget.get('kv_cache_mib')} MiB compute={budget.get('compute_buffer_mib')} MiB "
+            f"overhead={budget.get('context_overhead_mib')} MiB "
+            f"total={budget.get('total_mib')} MiB ctx={budget.get('ctx_size')}"
+        )
+    calibration = payload.get("calibration")
+    if isinstance(calibration, Mapping) and calibration.get("applied"):
+        print(
+            f"calibration: required VRAM raised {calibration.get('from_mib')} -> "
+            f"{calibration.get('to_mib')} MiB (observed peak "
+            f"{calibration.get('observed_peak_vram_mib')} MiB, headroom "
+            f"{calibration.get('headroom')})"
+        )
+    elif isinstance(calibration, Mapping) and "observed_peak_vram_mib" in calibration:
+        print(
+            f"calibration: observed peak {calibration.get('observed_peak_vram_mib')} MiB "
+            f"does not exceed derived budget"
+        )
+
+
 def _horizon_min(config: Config | None) -> float:
     return config.defaults.horizon_min if config is not None else DEFAULT_HORIZON_MIN
 
@@ -335,7 +480,7 @@ def _cmd_probe(args: argparse.Namespace) -> int:
 
 def _cmd_plan(args: argparse.Namespace) -> int:
     config = _optional_config(args)
-    workload = _resolve_workload(args.workload, config)
+    workload, model_payload = _resolve_workload_with_model(args, config)
     topology = _resolve_topology(args.topology, config)
     manager = LeaseManager(_resolve_store(args, config))
     horizon = _horizon_min(config)
@@ -378,6 +523,11 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     exit_code = EXIT_OK if ok else EXIT_DENIED
     if args.json:
         payload = receipt.to_dict()
+        if model_payload is not None:
+            payload["model"] = model_payload["model"]
+            payload["vram_budget"] = model_payload["vram_budget"]
+            if model_payload.get("calibration") is not None:
+                payload["calibration"] = model_payload["calibration"]
         if command is not None:
             payload["command"] = command.to_dict()
         if policy_decision is not None:
@@ -387,6 +537,8 @@ def _cmd_plan(args: argparse.Namespace) -> int:
             payload["ok"] = ok
         print(_json_dump(payload))
     else:
+        if model_payload is not None:
+            _print_model_summary(model_payload)
         print(format_receipt_text(receipt, explain=bool(args.explain)))
         if policy_decision is not None:
             for line in _policy_lines(policy_decision):
@@ -437,6 +589,14 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
         horizon_min=horizon,
         cooldown_uuids=manager.active_cooldown_uuids(),
     )
+    supported_flags: frozenset[str] | None = None
+    if bool(getattr(args, "probe_engine", False)):
+        binary_name = args.binary if args.engine == "llama" else "sd-cli"
+        try:
+            capabilities = probe_engine(binary_name, cache_path=args.engine_cache)
+        except EngineProbeError as exc:
+            raise CliError(str(exc)) from exc
+        supported_flags = capabilities.flags
     command = generate_command(
         receipt,
         workload,
@@ -448,6 +608,7 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
         horizon_min=horizon,
         engine=args.engine,
         allow_mixed_vendor=bool(args.allow_mixed_vendor),
+        supported_flags=supported_flags,
     )
     policy_decision: PolicyDecision | None = None
     if policy is not None:
@@ -822,6 +983,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         caps = detect_capabilities()
         containment_report = caps.to_dict()
         report["containment"] = containment_report
+    engines_report: list[dict[str, Any]] | None = None
+    if bool(getattr(args, "engines", False)):
+        engines_report = list(
+            doctor_engines(cache_path=getattr(args, "engine_cache", None))["engines"]
+        )
+        report["engines"] = engines_report
     if args.json:
         print(_json_dump(report))
     else:
@@ -848,6 +1015,22 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 f"  cgroupfs: {'available' if cgroupfs['available'] else 'unavailable'} "
                 f"({cgroupfs['reason']})"
             )
+        if engines_report is not None:
+            print("engines:")
+            for engine in engines_report:
+                if not engine.get("found"):
+                    print(f"  {engine.get('name')}: not found on PATH")
+                    continue
+                cache_note = (
+                    f"cached flags={engine.get('cached_flags')}"
+                    if engine.get("cache")
+                    else "no flag cache (use emit-cmd --probe-engine)"
+                )
+                print(
+                    f"  {engine.get('name')}: {engine.get('path')} "
+                    f"sha256={str(engine.get('sha256'))[:12]} "
+                    f"version={engine.get('version') or 'unknown'} ({cache_note})"
+                )
         if report["ok"] and not report["fixed"]:
             print("no issues found")
     return EXIT_OK if report["ok"] else EXIT_ERROR
@@ -862,6 +1045,17 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         raise CliError("--window must be > 0")
     records = read_records(path)
     summary = summarize_telemetry(records, window=args.window)
+    commit_payload: dict[str, Any] | None = None
+    if bool(getattr(args, "commit", False)):
+        peaks = observed_peaks(records)
+        cal_path = (
+            Path(args.calibration)
+            if getattr(args, "calibration", None)
+            else DEFAULT_CALIBRATION_PATH
+        )
+        merged = commit_calibration(cal_path, peaks)
+        commit_payload = {"workloads": merged, "committed_this_run": len(peaks)}
+        summary["calibration_commit"] = commit_payload
     if args.json:
         print(_json_dump(summary))
         return EXIT_OK
@@ -884,6 +1078,11 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         print(f"suggested reserve_mib: {summary['suggested_reserve_mib']}")
     for suggestion in summary["suggestions"]:
         print(f"suggestion: {suggestion}")
+    if commit_payload is not None:
+        print(
+            f"calibration committed: {commit_payload['committed_this_run']} workload(s) this run; "
+            f"state now tracks {len(commit_payload['workloads'])} workload(s)"
+        )
     print("config not modified; cooldown file not touched")
     return EXIT_OK
 
@@ -899,7 +1098,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
 
 def _cmd_explain(args: argparse.Namespace) -> int:
     config = _optional_config(args)
-    workload = _resolve_workload(args.workload, config)
+    workload, model_payload = _resolve_workload_with_model(args, config)
     topology = _resolve_topology(args.topology, config)
     manager = LeaseManager(_resolve_store(args, config))
     data = build_explanation(
@@ -909,9 +1108,16 @@ def _cmd_explain(args: argparse.Namespace) -> int:
         horizon_min=_horizon_min(config),
         cooldown_uuids=manager.active_cooldown_uuids(),
     )
+    if model_payload is not None:
+        data["model"] = model_payload["model"]
+        data["vram_budget"] = model_payload["vram_budget"]
+        if model_payload.get("calibration") is not None:
+            data["calibration"] = model_payload["calibration"]
     if args.json:
         print(_json_dump(data))
     else:
+        if model_payload is not None:
+            _print_model_summary(model_payload)
         print(format_explanation(data))
     return EXIT_OK if bool(data["ok"]) else EXIT_DENIED
 
@@ -1061,6 +1267,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     plan = sub.add_parser("plan", help="compute a placement receipt")
     _add_workload_arg(plan)
+    _add_gguf_args(plan)
     plan.add_argument("--topology", metavar="FILE", help="topology file (default: live probe)")
     _add_store_args(plan)
     plan.add_argument("--explain", action="store_true", help="show scores and rejections")
@@ -1098,6 +1305,17 @@ def build_parser() -> argparse.ArgumentParser:
     emit.add_argument("--host", default="127.0.0.1")
     emit.add_argument("--port", type=int, default=8080)
     emit.add_argument(
+        "--probe-engine",
+        action="store_true",
+        help="probe the engine binary (--version/--help), cache flags by SHA-256, and emit only advertised flags",
+    )
+    emit.add_argument(
+        "--engine-cache",
+        metavar="PATH",
+        default=None,
+        help="engine capability cache path for --probe-engine (default: state dir engine-capabilities.json)",
+    )
+    emit.add_argument(
         "--allow-mixed-vendor",
         action="store_true",
         help="allow a multi-GPU placement spanning vendors (device masking is then advisory)",
@@ -1115,6 +1333,7 @@ def build_parser() -> argparse.ArgumentParser:
         "explain", help="explain a placement: per-device scores, rejections, VRAM budget"
     )
     _add_workload_arg(explain)
+    _add_gguf_args(explain)
     explain.add_argument("--topology", metavar="FILE", help="topology file (default: live probe)")
     _add_store_args(explain)
     explain.add_argument("--json", action="store_true")
@@ -1245,6 +1464,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also report available containment enforcement (systemd --user / cgroupfs / none)",
     )
+    doctor.add_argument(
+        "--engines",
+        action="store_true",
+        help="also report detected engine binaries (llama-server, llama-cli, sd-cli) and flag-cache state",
+    )
+    doctor.add_argument(
+        "--engine-cache",
+        metavar="PATH",
+        default=None,
+        help="engine capability cache path for --engines (default: state dir engine-capabilities.json)",
+    )
 
     calibrate = sub.add_parser(
         "calibrate",
@@ -1254,6 +1484,17 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate.add_argument("--telemetry", metavar="PATH", default=None)
     calibrate.add_argument("--config", metavar="FILE", default=None)
     calibrate.add_argument("--window", type=int, default=50)
+    calibrate.add_argument(
+        "--commit",
+        action="store_true",
+        help="merge observed per-workload peak VRAM into the local calibration state file",
+    )
+    calibrate.add_argument(
+        "--calibration",
+        metavar="PATH",
+        default=None,
+        help="calibration state file for --commit (default: state dir calibration.json)",
+    )
     calibrate.add_argument("--json", action="store_true")
 
     demo = sub.add_parser(
@@ -1360,7 +1601,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _fail(EXIT_BUSY, str(exc), json_mode)
     except LeaseStoreError as exc:
         return _fail(EXIT_INPUT, str(exc), json_mode)
-    except (CliError, ConfigError, ProbeError, MiniYamlError, ValueError, OSError) as exc:
+    except (
+        CliError,
+        ConfigError,
+        ProbeError,
+        MiniYamlError,
+        EngineProbeError,
+        ValueError,
+        OSError,
+    ) as exc:
         return _fail(EXIT_INPUT, str(exc), json_mode)
     except LeaseError as exc:
         return _fail(EXIT_ERROR, str(exc), json_mode)

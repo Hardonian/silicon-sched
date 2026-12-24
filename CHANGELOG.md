@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.0] - 2026-12-23
+
+### Added
+
+- **GGUF parser & model physics (`gguf.py`)**: GGUF v2/v3 header/metadata/
+  tensor-info parsing (no tensor data reads, bounded counts/strings, fail
+  closed), weights from ggml tensor types, KV cache from architecture, compute
+  buffer and context-overhead allowance; `budget_model()` and
+  `workload_from_gguf()`.
+- **`plan --from-gguf` / `explain --from-gguf`** with `--ctx`,
+  `--cache-type-k/v`, `--workload-id`, `--compute-buffer-mib`,
+  `--context-overhead-mib`, `--allow-cpu-offload`, `--calibration`,
+  `--no-calibration`; model/budget output in text and JSON.
+- **Calibration state (`calibration.py`)**: `calibrate --telemetry PATH
+  --commit [--calibration PATH]` merges observed per-workload peak VRAM into a
+  0600 atomic state file; `plan --from-gguf` applies
+  `max(derived, observed_peak × 1.10)` when a workload entry matches.
+- **Engine capability probing (`engine_probe.py`)**: `emit-cmd --probe-engine`
+  (`--version`/`--help` under a hard timeout, SHA-256 keyed cache, flag
+  filtering, required-flag refusal) and `doctor --engines` (binary/version/
+  SHA-256/cache report).
+
+### Changed
+
+- `codegen.generate_command(..., supported_flags=...)` filters unadvertised
+  flags and refuses when required flags are missing.
+- CLI catches `EngineProbeError` with the standard input-error contract (exit
+  4) instead of a traceback.
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

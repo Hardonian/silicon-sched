@@ -26,6 +26,50 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
                                           └──► serve    ──► hardened loopback /v1/* API
 ```
 
+## What's new in 0.7.0 (model physics)
+
+v0.7 derives VRAM demand from the model itself instead of a guessed number.
+
+- **GGUF parser (`gguf.py`):** reads only the GGUF v2/v3 header, metadata and
+  tensor-info table (never tensor data), extracts architecture/layers/heads/KV
+  heads/head dim/context/MoE counts, maps ggml tensor types to bits-per-weight
+  and computes weights from tensor dimensions. Missing required keys and
+  unknown tensor types fail closed.
+- **Model-aware budget:** `weights + KV cache (layers × KV heads × head dim ×
+  ctx × K/V cache type bits / 8) + compute buffer (max 256 MiB, 5%) +
+  conservative context overhead (384 MiB, +256 MiB per extra visible GPU)`.
+  Overrides: `--ctx`, `--cache-type-k/v`, `--compute-buffer-mib`,
+  `--context-overhead-mib`.
+- **`plan --from-gguf PATH` / `explain --from-gguf PATH`:** derive a workload
+  from the model, show `model:` / `budget:` lines, and include `model` +
+  `vram_budget` in JSON. `--model` still controls `--emit-cmd`'s path.
+- **Calibration state:** `calibrate --telemetry PATH --commit` merges observed
+  per-workload peak VRAM into `~/.local/state/silicon-sched/calibration.json`
+  (0600, atomic; checked-in presets are never rewritten). `plan --from-gguf`
+  raises its requirement to `max(derived, observed_peak × 1.10)` when a
+  calibration entry matches the workload id (`gguf:<stem>` or `--workload-id`);
+  disable with `--no-calibration`.
+- **Engine capability probing:** `emit-cmd --probe-engine` runs
+  `<binary> --version` / `--help` under a hard timeout, parses advertised
+  flags, caches them by binary SHA-256, and emits only advertised flags
+  (omitting unsupported optional flags with a warning; refusing if a required
+  flag is missing). `doctor --engines` reports detected
+  `llama-server`/`llama-cli`/`sd-cli` binaries, versions, SHA-256 and cache
+  state.
+
+```bash
+# Derive the workload from the GGUF header, then place it
+silicon-sched plan --from-gguf models/agent-64k.gguf \
+  --topology examples/frankenstein_3gpu_no_p2p.json --json
+
+# Probe the installed engine once; only flags it advertises are emitted
+silicon-sched emit-cmd agent-64k --probe-engine --model models/agent-64k.gguf
+
+# Record observed peaks from run telemetry and use them in future plans
+silicon-sched calibrate --telemetry .state/telemetry.jsonl --commit
+silicon-sched plan --from-gguf models/agent-64k.gguf --workload-id gguf:agent-64k
+```
+
 ## What's new in 0.6.0 (containment & identity)
 
 v0.6 makes a lease release mean the resource is actually free.
@@ -352,16 +396,16 @@ cooldown mutation.
 | Command | Purpose |
 | --- | --- |
 | `silicon-sched probe [--mock FILE] [--json] [--show-uuids]` | Read-only multi-vendor probe or topology load; reports probe errors/warnings separately |
-| `silicon-sched plan [WORKLOAD] [--topology FILE] [--store PATH] [--explain] [--json] [--emit-cmd] [--engine llama\|sdcli] [--policy FILE] [--receipt-out PATH]` | Deterministic placement, optional policy gate and audit receipt |
-| `silicon-sched explain [WORKLOAD] [--topology FILE] [--store PATH] [--json]` | Per-device score breakdown, VRAM budget, exact rejection reasons, advice |
-| `silicon-sched emit-cmd [WORKLOAD] [--engine llama\|sdcli] [--binary llama-server\|llama-cli] [--model PATH] [--host H] [--port N] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] [--json]` | Generate an engine command with device-visibility prefix (exit 2 on refusal/policy denial) |
+| `silicon-sched plan [WORKLOAD] [--from-gguf PATH] [--ctx N] [--cache-type-k T] [--cache-type-v T] [--workload-id ID] [--calibration PATH] [--no-calibration] [--compute-buffer-mib N] [--context-overhead-mib N] [--allow-cpu-offload] [--topology FILE] [--store PATH] [--explain] [--json] [--emit-cmd] [--engine llama\|sdcli] [--policy FILE] [--receipt-out PATH]` | Deterministic placement, optional GGUF-derived budget/calibration, policy gate and audit receipt |
+| `silicon-sched explain [WORKLOAD] [--from-gguf PATH] [--ctx N] [--cache-type-k T] [--cache-type-v T] [--workload-id ID] [--calibration PATH] [--no-calibration] [--compute-buffer-mib N] [--context-overhead-mib N] [--allow-cpu-offload] [--topology FILE] [--store PATH] [--json]` | Per-device score breakdown, VRAM budget, exact rejection reasons, advice |
+| `silicon-sched emit-cmd [WORKLOAD] [--engine llama\|sdcli] [--binary llama-server\|llama-cli] [--probe-engine] [--engine-cache PATH] [--model PATH] [--host H] [--port N] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] [--json]` | Generate an engine command with device-visibility prefix; `--probe-engine` filters to flags advertised by the probed binary (exit 2 on refusal/policy denial) |
 | `silicon-sched run [WORKLOAD] [--topology FILE] [--live-telemetry] [--containment auto\|systemd\|cgroupfs\|none] [--memory-max-mib N] [--pids-max N] [--cpuset-cpus CPUS] [--dry-run] [--telemetry PATH] [--env-pass KEY] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] -- <cmd...>` | Supervised run: lease, allowlisted env, cgroup containment (when available), process-group cleanup, fail-closed telemetry, thermal trip, receipt (`--topology FILE` runs without live telemetry unless `--live-telemetry`) |
 | `silicon-sched lease acquire [WORKLOAD] (--pid PID \| --hold) [--timeout S]` | Acquire a lease for an existing owner PID, or block holding it until SIGINT/SIGTERM |
 | `silicon-sched lease status\|release\|reap` | Lease store inspection/maintenance |
 | `silicon-sched verify-receipt <PATH> [--require-signature] [--expected-count N] [--expected-tail-hash SHA256] [--json]` | Verify hash, chain, seq, optional HMAC and truncation anchors (exit 0/2) |
 | `silicon-sched replay <RECEIPT.json> [--policy FILE] [--json]` | Offline replay + deterministic drift diff |
-| `silicon-sched doctor [--store PATH] [--fix] [--containment] [--json]` | Store health: stale/reused/boot-mismatched leases, live fences, corruption, orphan temps, lock filesystem; `--containment` reports available enforcement backends |
-| `silicon-sched calibrate\|stats --telemetry PATH [--window N] [--json]` | Read-only telemetry summary and reserve/thermal suggestions |
+| `silicon-sched doctor [--store PATH] [--fix] [--containment] [--engines] [--engine-cache PATH] [--json]` | Store health: stale/reused/boot-mismatched leases, live fences, corruption, orphan temps, lock filesystem; `--containment` reports enforcement backends; `--engines` reports detected engine binaries + flag-cache state |
+| `silicon-sched calibrate\|stats --telemetry PATH [--window N] [--commit] [--calibration PATH] [--json]` | Telemetry summary and reserve/thermal suggestions; `--commit` merges observed workload peaks into the local calibration state (0600, atomic) |
 | `silicon-sched demo [--json]`, `simulate [--json]` | Synthetic scenarios (no live hardware/state) |
 | `silicon-sched serve [--host 127.0.0.1] [--port 11490] [--policy FILE] [--allow-non-loopback]` | Hardened loopback HTTP API |
 
@@ -436,11 +480,17 @@ errors (exit 4). See [`examples/config.toml`](examples/config.toml).
   records resource-limit warnings if controllers cannot be enabled. `auto`
   falls back to the first available backend and warns; check
   `doctor --containment`.
-- **No model introspection.** VRAM demand is user-supplied. The budget is a
-  documented heuristic (5% compute buffer, 20% KV cache for LLM/MoE) unless
-  `compute_buffer_mib` / `kv_cache_vram_mib` are given. GGUF layer shapes, KV
-  dims, MoE router sizes, CUDA context overhead per driver, and allocator
-  fragmentation are not parsed or modeled.
+- **Model budgets are derived estimates, not measurements.** `--from-gguf`
+  parses GGUF v2/v3 headers and computes weights from tensor type
+  bits-per-weight approximations (e.g. Q4_K ≈ 4.5 bpw) plus KV cache, a 5%
+  compute buffer and a conservative context-overhead allowance. It does not
+  model backend allocator fragmentation, graph/cuda-graph buffers, vision
+  towers/MMProj, or per-driver context overhead; measure with telemetry and use
+  `calibrate --commit` (keyed by workload id) to raise budgets from observed
+  peaks. GGUF v1, unknown ggml tensor types and missing required metadata fail
+  closed. Engine probing executes the engine binary with `--version/--help`
+  (opt-in `--probe-engine` / `doctor --engines`); flag parsing is textual and
+  best-effort across engine versions.
 - **Single-shot probes cannot measure a thermal slope.** `probe` reports
   `temp_slope_c_per_min: null`. Slope-aware projection only exists inside a
   supervised run (rolling least-squares over the last 60 s, 2-minute horizon).
@@ -495,7 +545,8 @@ topologies).
 MIT — see [`LICENSE`](LICENSE). Citation metadata is in
 [`CITATION.cff`](CITATION.cff). Security policy: [`SECURITY.md`](SECURITY.md).
 Contributions: [`CONTRIBUTING.md`](CONTRIBUTING.md). Release notes:
-[`docs/RELEASE_NOTES_v0.6.0.md`](docs/RELEASE_NOTES_v0.6.0.md) (current),
+[`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md) (current),
+[`docs/RELEASE_NOTES_v0.6.0.md`](docs/RELEASE_NOTES_v0.6.0.md),
 [`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md) and
 [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md). Roadmap:
 [`docs/ROADMAP.md`](docs/ROADMAP.md).

@@ -52,6 +52,13 @@ What v0.5.x actually enforces (each covered by tests):
   does not probe live telemetry unless `--live-telemetry` is passed (lease +
   process-group supervision only), so a modeled topology is never silently
   bound to unrelated live GPUs.
+- **Model parsing and engine probing.** `--from-gguf` reads only GGUF v2/v3
+  header/metadata/tensor-info tables with bounded counts, strings and array
+  lengths; malformed or unknown files fail closed and model bytes are never
+  executed. `emit-cmd --probe-engine` and `doctor --engines` execute the
+  user's engine binary with `--version`/`--help` under a hard 3 s timeout;
+  capability caches and calibration state are `0600` atomic JSON and corrupt
+  state fails closed (cache is treated as disposable and rewritten).
 - **Secret scrubbing.** `--api-key`, `--hf-token`, `--token`, `--password`,
   `Authorization:` headers, `Bearer`/`Basic` tokens, URL `user:pass@`
   credentials, `-p`/`--prompt` values and known secret shapes are redacted from
