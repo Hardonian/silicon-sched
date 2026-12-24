@@ -26,6 +26,69 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
                                           └──► serve    ──► hardened loopback /v1/* API
 ```
 
+## What's new in 0.8.0 (queue, policy v2, serving adapters)
+
+v0.8 turns the planner into a single-host admission point and adds thin local
+serving adapters.
+
+- **Durable admission queue:** `run --queue [--queue-timeout S] [--queue-db PATH]`
+  enqueues a durable SQLite (WAL) entry when admission is denied and waits.
+  Ordering is deterministic: priority rank (`interactive` → `image_burst` →
+  `background` → `benchmark`) then FIFO sequence; only the head may attempt
+  admission, so later jobs cannot jump ahead. Denied heads back off
+  exponentially (0.2 s × 2ⁿ, capped at 5 s) while staying head. Entries are
+  marked `abandoned` when the owner PID dies/boot changes, `expired` after
+  `--queue-timeout` (monotonic clock), and `cancelled` via
+  `silicon-sched queue cancel <id>`. No preemption: running leases are never
+  broken. `silicon-sched queue status [--json]` shows head/counts/entries.
+- **Lease-scoped port allocation:** `run --auto-port --port-range START-END`
+  reserves the first free/bindable loopback port in a flock-protected store
+  keyed by lease id + owner PID, substitutes `{port}` in argv and
+  `--ready-url`, and releases the reservation only after the process tree is
+  verified gone. Stale reservations (dead/reused PID, boot change) are
+  reclaimed; `--port-range` defaults to `8080-8189`.
+- **Readiness checks:** `run --ready-url http://127.0.0.1:{port}/health
+  --ready-timeout S` polls a loopback HTTP endpoint until 2xx; if it never
+  becomes ready the job is terminated with `stop_reason=readiness_failed`
+  (exit 143, lease released). Any non-2xx/connection error means not ready.
+- **Policy v2:** optional `allowed_model_sha256` (SHA-256 of the declared model
+  and every model/file path in argv) and `allowed_binary_sha256` (SHA-256 of
+  argv[0]'s engine binary); both fail closed when a file cannot be hashed.
+  `allowed_engines` now also accepts `vllm`. Policy decisions stay embedded in
+  receipts with `policy_hash`.
+- **Single-GPU vLLM adapter:** `emit-cmd --engine vllm` emits `vllm serve
+  <model> --host --port --max-model-len --gpu-memory-utilization` with the
+  selected GPU's visibility env; multi-GPU splits, RAM offload and image
+  workloads are refused. `--gpu-memory-utilization` is derived from
+  `(vram_required + reserve) / gpu_total` capped at 0.95 and warns it is a
+  budget estimate. `--probe-engine` does not probe vLLM serve flags.
+- **ComfyUI adapter:** `silicon-sched comfyui submit WORKFLOW.json [--url
+  http://127.0.0.1:8188] [--wait/--no-wait] [--timeout S] [--json]` posts an
+  API-format workflow to `/prompt`, reads `prompt_id`, and polls
+  `/history/<id>` until completion (or reports `status_str=error`). Loopback
+  only; no auth, upload or websocket.
+- **HTTP API frozen as-is** (no new endpoints) with the existing redaction
+  review and tests.
+
+```bash
+# Queue a second job behind a running one (priority rank then FIFO)
+silicon-sched run image-gguf-safe --topology rig.json --queue --queue-timeout 600 -- \
+  llama-server -m models/image.gguf --port 8081
+
+# Allocate a lease-scoped port, wait for llama-server health, and queue if busy
+silicon-sched run agent-64k --topology rig.json --queue --auto-port \
+  --port-range 8080-8089 --ready-url 'http://127.0.0.1:{port}/health' -- \
+  llama-server -m models/agent-64k.gguf --host 127.0.0.1 --port {port}
+
+silicon-sched queue status --json
+
+# Single-GPU vLLM command
+silicon-sched emit-cmd agent-64k --engine vllm --model models/agent-64k.gguf --port 8000
+
+# Submit a ComfyUI workflow and wait for outputs
+silicon-sched comfyui submit workflow.json --url http://127.0.0.1:8188 --json
+```
+
 ## What's new in 0.7.0 (model physics)
 
 v0.7 derives VRAM demand from the model itself instead of a guessed number.
@@ -124,7 +187,7 @@ and scoped down instead of re-worded.
 | Runner containment | Child env is an allowlist (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TERM`, `USER`, `LOGNAME`, plus explicit `--env-pass KEY`). Signing keys, `HF_TOKEN`, `OPENAI_*`, `ANTHROPIC_*`, `AWS_*`, `LD_PRELOAD`, `LD_LIBRARY_PATH` are stripped (the receipt key can never be passed). Children spawn in a new session with `PR_SET_PDEATHSIG`; termination targets the whole process group and verifies the PGID is gone before releasing the lease. Failed `renew()` terminates the job (`lease_lost`). |
 | Device visibility | Runner and `emit-cmd` set `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`+`ROCR_VISIBLE_DEVICES`, or `ZE_AFFINITY_MASK` in receipt order; the generated shell line carries the env prefix. Mixed-vendor placements are refused unless explicitly allowed; Apple has no masking env var and says so. |
 | Secret scrubbing | `--api-key`, `--hf-token`, `--token`, `Authorization:`, `Bearer`, URL `user:pass@`, `-p`/`--prompt` and known secret shapes are redacted from argv/receipts. Lease stores never persist raw commands: only `command_hash` + sanitized `command_preview` (legacy `command` fields migrate on read). |
-| Policy enforcement | `allowed_model_roots` validates every model/file path in the final argv (`-m`, `--model`, `--lora`, `--mmproj`, `--draft-model`, `--vae`, `--control-net`, `=` and space forms), not just the workload path. `local_only` also catches `--hf-repo`, `-hf`, `--hf-file`, `--model-url`, `--lora-url` and remote env vars (`HF_ENDPOINT`, proxies, `OPENAI_BASE_URL`, ...). `deny_by_default` refuses empty `requires_dtypes` (unless `allow_missing_dtypes`), disallowed engines (`allowed_engines`) and unlisted flags (`allowed_flags`). Policy is re-evaluated immediately before spawn. |
+| Policy enforcement | `allowed_model_roots` validates every model/file path in the final argv (`-m`, `--model`, `--lora`, `--mmproj`, `--draft-model`, `--vae`, `--control-net`, `=` and space forms), not just the workload path. `local_only` also catches `--hf-repo`, `-hf`, `--hf-file`, `--model-url`, `--lora-url` and remote env vars (`HF_ENDPOINT`, proxies, `OPENAI_BASE_URL`, ...). `deny_by_default` refuses empty `requires_dtypes` (unless `allow_missing_dtypes`), disallowed engines (`allowed_engines`, including `vllm`) and unlisted flags (`allowed_flags`). Policy v2 adds `allowed_model_sha256` and `allowed_binary_sha256` (fail-closed hashing of model paths and argv[0]). Policy is re-evaluated immediately before spawn. |
 | Lease store correctness | Lock file opened `O_CLOEXEC` with inode verification (replaced/vanished lock file is retried, never silently accepted). Temp files created `0600` from creation. Readers take a shared lock. NFS/FUSE-class filesystems are refused unless explicitly allowed. Leases record `boot_id` + `/proc/<pid>/stat` start time; TTL uses monotonic expiry for the same boot, so wall-clock jumps neither expire nor extend leases. CLI `lease acquire` now requires `--pid` or `--hold` (the dying CLI PID is never recorded silently). |
 | Cooldown is real and bounded | Markers carry `cooldown_until` for unhealthy thermal/reserve/telemetry/lease-loss releases; `acquire` reads active cooldowns and rejects cooled-down devices. Retention is capped at the last 200 markers. The Failed-Admission Cooldown Invariant still holds: a rejected admission does not touch cooldown bytes/mtime/size/inode. |
 | Fencing | Per-device `fencing_epoch` is stored in the lease store, attached to leases and recorded in receipts. |
@@ -321,8 +384,11 @@ allowed_precisions = ["fp16", "int8_dp4a"]
 denied_precisions = ["fp8", "bf16"]
 allowed_model_roots = ["models"]     # checks workload path + every -m/--lora/... in argv
 allow_missing_dtypes = false         # deny_by_default refuses empty requires_dtypes
-allowed_engines = ["llama"]
+allowed_engines = ["llama", "vllm"]
 allowed_flags = ["-m", "--host", "--port", "--ctx-size", "--n-gpu-layers"]
+# Policy v2 (optional): pin model and engine binary SHA-256 digests
+# allowed_model_sha256 = ["<64-char sha256>"]
+# allowed_binary_sha256 = ["<64-char sha256>"]
 max_temp_c = 80.0
 max_projected_temp_c = 84.0
 allow_host_ram_offload = true
@@ -396,10 +462,12 @@ cooldown mutation.
 | Command | Purpose |
 | --- | --- |
 | `silicon-sched probe [--mock FILE] [--json] [--show-uuids]` | Read-only multi-vendor probe or topology load; reports probe errors/warnings separately |
-| `silicon-sched plan [WORKLOAD] [--from-gguf PATH] [--ctx N] [--cache-type-k T] [--cache-type-v T] [--workload-id ID] [--calibration PATH] [--no-calibration] [--compute-buffer-mib N] [--context-overhead-mib N] [--allow-cpu-offload] [--topology FILE] [--store PATH] [--explain] [--json] [--emit-cmd] [--engine llama\|sdcli] [--policy FILE] [--receipt-out PATH]` | Deterministic placement, optional GGUF-derived budget/calibration, policy gate and audit receipt |
+| `silicon-sched plan [WORKLOAD] [--from-gguf PATH] [--ctx N] [--cache-type-k T] [--cache-type-v T] [--workload-id ID] [--calibration PATH] [--no-calibration] [--compute-buffer-mib N] [--context-overhead-mib N] [--allow-cpu-offload] [--topology FILE] [--store PATH] [--explain] [--json] [--emit-cmd] [--engine llama\|sdcli\|vllm] [--policy FILE] [--receipt-out PATH]` | Deterministic placement, optional GGUF-derived budget/calibration, policy gate and audit receipt |
 | `silicon-sched explain [WORKLOAD] [--from-gguf PATH] [--ctx N] [--cache-type-k T] [--cache-type-v T] [--workload-id ID] [--calibration PATH] [--no-calibration] [--compute-buffer-mib N] [--context-overhead-mib N] [--allow-cpu-offload] [--topology FILE] [--store PATH] [--json]` | Per-device score breakdown, VRAM budget, exact rejection reasons, advice |
-| `silicon-sched emit-cmd [WORKLOAD] [--engine llama\|sdcli] [--binary llama-server\|llama-cli] [--probe-engine] [--engine-cache PATH] [--model PATH] [--host H] [--port N] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] [--json]` | Generate an engine command with device-visibility prefix; `--probe-engine` filters to flags advertised by the probed binary (exit 2 on refusal/policy denial) |
-| `silicon-sched run [WORKLOAD] [--topology FILE] [--live-telemetry] [--containment auto\|systemd\|cgroupfs\|none] [--memory-max-mib N] [--pids-max N] [--cpuset-cpus CPUS] [--dry-run] [--telemetry PATH] [--env-pass KEY] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] -- <cmd...>` | Supervised run: lease, allowlisted env, cgroup containment (when available), process-group cleanup, fail-closed telemetry, thermal trip, receipt (`--topology FILE` runs without live telemetry unless `--live-telemetry`) |
+| `silicon-sched emit-cmd [WORKLOAD] [--engine llama\|sdcli\|vllm] [--binary llama-server\|llama-cli] [--probe-engine] [--engine-cache PATH] [--model PATH] [--host H] [--port N] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] [--json]` | Generate an engine command with device-visibility prefix; `--engine vllm` is single-GPU only; `--probe-engine` filters to flags advertised by the probed binary (exit 2 on refusal/policy denial) |
+| `silicon-sched run [WORKLOAD] [--topology FILE] [--live-telemetry] [--containment auto\|systemd\|cgroupfs\|none] [--memory-max-mib N] [--pids-max N] [--cpuset-cpus CPUS] [--queue] [--queue-timeout S] [--queue-db PATH] [--auto-port] [--port-range START-END] [--port-store PATH] [--ready-url URL] [--ready-timeout S] [--dry-run] [--telemetry PATH] [--env-pass KEY] [--allow-mixed-vendor] [--policy FILE] [--receipt-out PATH] -- <cmd...>` | Supervised run: lease, durable queueing, cgroup containment, lease-scoped `{port}` allocation, loopback HTTP readiness, process-group cleanup, fail-closed telemetry, receipt |
+| `silicon-sched queue status [--db PATH] [--json]` / `queue cancel <ID>` | Inspect head/counts/entries or cancel a still-queued entry (durable SQLite WAL queue) |
+| `silicon-sched comfyui submit WORKFLOW.json [--url URL] [--timeout S] [--poll-interval S] [--no-wait] [--json]` | Loopback ComfyUI adapter: `POST /prompt` + poll `/history/<id>` (no upload/auth/websocket) |
 | `silicon-sched lease acquire [WORKLOAD] (--pid PID \| --hold) [--timeout S]` | Acquire a lease for an existing owner PID, or block holding it until SIGINT/SIGTERM |
 | `silicon-sched lease status\|release\|reap` | Lease store inspection/maintenance |
 | `silicon-sched verify-receipt <PATH> [--require-signature] [--expected-count N] [--expected-tail-hash SHA256] [--json]` | Verify hash, chain, seq, optional HMAC and truncation anchors (exit 0/2) |
@@ -480,6 +548,27 @@ errors (exit 4). See [`examples/config.toml`](examples/config.toml).
   records resource-limit warnings if controllers cannot be enabled. `auto`
   falls back to the first available backend and warns; check
   `doctor --containment`.
+- **Queue is local and non-preemptive.** SQLite WAL queue is single-host and
+  requires a local filesystem (no NFS/network FS); it never preempts a running
+  lease. Priority is rank + FIFO sequence only, with bounded exponential
+  backoff for the head; `--queue-timeout` uses the monotonic clock per boot.
+  Queue entries are marked abandoned when the owner PID dies or the boot
+  changes; they are not persisted across a reboot as runnable work.
+- **Port and readiness helpers are loopback userspace.** `--auto-port` reserves
+  from a 0600 flock-protected JSON store keyed by lease/PID and probes a
+  `127.0.0.1` bind immediately before returning (small TOCTOU window before
+  the child binds); reservations are released only after the process tree is
+  gone. `--ready-url` accepts loopback http(s) only and treats non-2xx/timeouts
+  as not ready. The HTTP API remains frozen as-is (no new endpoints in v0.8).
+- **Adapters are thin.** vLLM is single-GPU only (`vllm serve`; no tensor
+  parallel, no offload) and derives `--gpu-memory-utilization` from the
+  budget. ComfyUI adapter is loopback-only with no auth, upload or websocket;
+  it submits API-format workflow JSON and polls `/history/<id>`.
+- **Policy hash checks are TOCTOU like path checks.** `allowed_model_sha256` /
+  `allowed_binary_sha256` hash files in Python before exec; the engine reopens
+  them itself. When the policy sets them, unreadable/missing files fail closed;
+  the binary hash is enforced whenever argv is present (emit/pre-spawn), not at
+  argv-less plan time.
 - **Model budgets are derived estimates, not measurements.** `--from-gguf`
   parses GGUF v2/v3 headers and computes weights from tensor type
   bits-per-weight approximations (e.g. Q4_K ≈ 4.5 bpw) plus KV cache, a 5%
@@ -545,7 +634,8 @@ topologies).
 MIT — see [`LICENSE`](LICENSE). Citation metadata is in
 [`CITATION.cff`](CITATION.cff). Security policy: [`SECURITY.md`](SECURITY.md).
 Contributions: [`CONTRIBUTING.md`](CONTRIBUTING.md). Release notes:
-[`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md) (current),
+[`docs/RELEASE_NOTES_v0.8.0.md`](docs/RELEASE_NOTES_v0.8.0.md) (current),
+[`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md),
 [`docs/RELEASE_NOTES_v0.6.0.md`](docs/RELEASE_NOTES_v0.6.0.md),
 [`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md) and
 [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md). Roadmap:

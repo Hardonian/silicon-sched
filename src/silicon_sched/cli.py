@@ -36,6 +36,13 @@ from .calibration import (
 )
 from .capabilities import capability_warnings_for_gpus
 from .codegen import CommandPlan, generate_command
+from .comfyui import (
+    DEFAULT_COMFYUI_URL,
+    ComfyUIError,
+    load_workflow,
+    submit_prompt,
+    wait_for_result,
+)
 from .config import Config, ConfigError, apply_config, load_config
 from .containment import BACKENDS, detect_capabilities
 from .demo import format_demo, run_demo
@@ -52,8 +59,10 @@ from .lease import (
 from .mini_yaml import MiniYamlError
 from .models import KV_CACHE_TYPES, AdmissionDenied, PlacementReceipt, Topology, Workload
 from .policy import Policy, PolicyDecision, PolicyError, evaluate_policy, load_policy
+from .ports import PortError
 from .probe import ProbeError, load_topology, load_workload, probe_live, probe_live_outcome
 from .profiles import PRESET_NAMES, get_preset
+from .queue import QueueError, QueueManager
 from .receipts import (
     ReceiptError,
     ReceiptLog,
@@ -108,8 +117,12 @@ def _policy_lines(decision: PolicyDecision) -> list[str]:
 
 
 def _detect_engine(command: Sequence[str]) -> str:
-    if command and Path(command[0]).name.startswith("sd-cli"):
-        return "sdcli"
+    if command:
+        name = Path(command[0]).name
+        if name.startswith("sd-cli"):
+            return "sdcli"
+        if name.startswith("vllm"):
+            return "vllm"
     return "llama"
 
 
@@ -131,6 +144,7 @@ def _write_receipt(
     containment: Mapping[str, Any] | None = None,
     binary: Mapping[str, Any] | None = None,
     wait_status: Mapping[str, Any] | None = None,
+    port: int | None = None,
 ) -> None:
     if not path:
         return
@@ -151,6 +165,7 @@ def _write_receipt(
             containment=containment,
             binary=binary,
             wait_status=wait_status,
+            port=port,
         )
         if path.endswith(".jsonl"):
             ReceiptLog(path).append(document)
@@ -591,6 +606,11 @@ def _cmd_emit_cmd(args: argparse.Namespace) -> int:
     )
     supported_flags: frozenset[str] | None = None
     if bool(getattr(args, "probe_engine", False)):
+        if args.engine == "vllm":
+            raise CliError(
+                "--probe-engine supports llama and sdcli engines only; "
+                "vllm serve flags are not probed here"
+            )
         binary_name = args.binary if args.engine == "llama" else "sd-cli"
         try:
             capabilities = probe_engine(binary_name, cache_path=args.engine_cache)
@@ -742,11 +762,100 @@ def _cmd_lease(args: argparse.Namespace) -> int:
     raise CliError(f"unknown lease action: {action!r}")
 
 
+def _parse_port_range(text: str) -> tuple[int, int]:
+    raw = text.strip()
+    left, sep, right = raw.partition("-")
+    if not sep:
+        raise CliError("--port-range must be START-END, e.g. 8080-8189")
+    try:
+        start = int(left)
+        end = int(right)
+    except ValueError as exc:
+        raise CliError(f"--port-range must contain integers: {text!r}") from exc
+    if not (1 <= start <= end <= 65535):
+        raise CliError("--port-range must satisfy 1 <= START <= END <= 65535")
+    return start, end
+
+
+def _resolve_queue_db(args: argparse.Namespace, config: Config | None) -> Path:
+    explicit = getattr(args, "db", None) or getattr(args, "queue_db", None)
+    if explicit:
+        return Path(explicit)
+    return Path(_resolve_store(args, config)).with_name("queue.db")
+
+
+def _cmd_queue(args: argparse.Namespace) -> int:
+    config = _optional_config(args)
+    manager = QueueManager(_resolve_queue_db(args, config))
+    action = args.queue_action
+    if action == "status":
+        report = manager.status()
+        if args.json:
+            print(_json_dump(report))
+        else:
+            print(
+                f"queue: head={report['head'] or 'none'} queued={report['queued']} "
+                f"states={report['counts']}"
+            )
+            for entry in report["entries"]:
+                reason = f" reason={entry['reason']}" if entry["reason"] else ""
+                print(
+                    f"  {entry['id']} state={entry['state']} priority={entry['priority']} "
+                    f"workload={entry['workload_id']} attempts={entry['attempts']}{reason}"
+                )
+        return EXIT_OK
+    if action == "cancel":
+        cancelled = manager.cancel(args.entry_id, reason=args.reason)
+        if args.json:
+            print(_json_dump({"ok": cancelled, "cancelled": args.entry_id if cancelled else None}))
+        elif cancelled:
+            print(f"cancelled: {args.entry_id}")
+        else:
+            print(f"not cancelled (unknown or not queued): {args.entry_id}")
+        return EXIT_OK if cancelled else EXIT_DENIED
+    raise CliError(f"unknown queue action: {action!r}")
+
+
+def _cmd_comfyui(args: argparse.Namespace) -> int:
+    if args.comfyui_action != "submit":
+        raise CliError(f"unknown comfyui action: {args.comfyui_action!r}")
+    workflow = load_workflow(args.workflow)
+    prompt_id = submit_prompt(workflow, url=args.url)
+    completed = False
+    result_entry: dict[str, Any] | None = None
+    if not bool(args.no_wait):
+        result_entry = wait_for_result(
+            prompt_id,
+            url=args.url,
+            timeout_s=args.timeout,
+            poll_s=args.poll_interval,
+        )
+        completed = True
+    if args.json:
+        payload: dict[str, Any] = {"ok": True, "prompt_id": prompt_id, "completed": completed}
+        if result_entry is not None:
+            outputs = result_entry.get("outputs")
+            payload["outputs"] = (
+                sorted(str(key) for key in outputs) if isinstance(outputs, Mapping) else []
+            )
+        print(_json_dump(payload))
+    else:
+        print(f"prompt_id: {prompt_id}")
+        if completed:
+            outputs = result_entry.get("outputs") if result_entry is not None else None
+            count = len(outputs) if isinstance(outputs, Mapping) else 0
+            print(f"completed: yes (output nodes: {count})")
+        else:
+            print("completed: no (submitted, not waiting)")
+    return EXIT_OK
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     config = _optional_config(args)
     workload = _resolve_workload(args.workload, config)
     topology = _resolve_topology(args.topology, config)
-    manager = LeaseManager(_resolve_store(args, config))
+    store_path = _resolve_store(args, config)
+    manager = LeaseManager(store_path)
     horizon = _horizon_min(config)
     policy = _load_policy(args.policy)
     command = list(args.cmd)
@@ -855,6 +964,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
         metrics_fn = _metrics
     lease_pre_hash = lease_state_hash(manager.store_path)
+    queue_manager: QueueManager | None = None
+    if bool(getattr(args, "queue", False)):
+        queue_timeout = getattr(args, "queue_timeout", None)
+        if queue_timeout is not None and queue_timeout <= 0:
+            raise CliError("--queue-timeout must be > 0")
+        queue_db = (
+            Path(args.queue_db)
+            if getattr(args, "queue_db", None)
+            else Path(store_path).with_name("queue.db")
+        )
+        queue_manager = QueueManager(queue_db)
+    port_range = _parse_port_range(getattr(args, "port_range", "8080-8189"))
+    port_store = (
+        Path(args.port_store)
+        if getattr(args, "port_store", None)
+        else Path(store_path).with_name("ports.json")
+    )
     pre_spawn = None
     if policy is not None:
 
@@ -892,6 +1018,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         containment_memory_max_mib=args.memory_max_mib,
         containment_pids_max=args.pids_max,
         containment_cpuset=args.cpuset_cpus,
+        queue=queue_manager,
+        queue_timeout_s=getattr(args, "queue_timeout", None),
+        auto_port=bool(getattr(args, "auto_port", False)),
+        port_range=port_range,
+        port_store=port_store,
+        ready_url=getattr(args, "ready_url", None),
+        ready_timeout_s=float(getattr(args, "ready_timeout", 30.0)),
     )
     for warning in result.warnings:
         print(f"warning: {warning}", file=sys.stderr)
@@ -927,6 +1060,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "containment": result.containment,
         "binary": result.binary,
         "wait_status": result.wait_status,
+        "port": result.port,
+        "queue_entry_id": result.queue_entry_id,
         "warnings": list(result.warnings),
     }
     if policy_decision is not None:
@@ -941,9 +1076,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
     if result.stop_reason == "spawn_error":
         cli_exit = EXIT_INPUT
-    elif result.stop_reason == "timeout":
+    elif result.stop_reason in ("timeout", "queue_timeout"):
         cli_exit = EXIT_BUSY
-    elif result.stop_reason in (
+    elif result.stop_reason.startswith("queue_"):
+        cli_exit = EXIT_DENIED
+    elif result.stop_reason == "readiness_failed" or result.stop_reason in (
         "thermal_trip",
         "thermal_slope",
         "reserve_breach",
@@ -970,6 +1107,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             containment=result.containment,
             binary=result.binary,
             wait_status=result.wait_status,
+            port=result.port,
         )
     return cli_exit
 
@@ -1278,7 +1416,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--model", metavar="PATH", default=None, help="model path for --emit-cmd")
     plan.add_argument(
         "--engine",
-        choices=["llama", "sdcli"],
+        choices=["llama", "sdcli", "vllm"],
         default="llama",
         help="command engine for --emit-cmd (default: llama)",
     )
@@ -1298,9 +1436,9 @@ def build_parser() -> argparse.ArgumentParser:
     emit.add_argument("--binary", choices=["llama-server", "llama-cli"], default="llama-server")
     emit.add_argument(
         "--engine",
-        choices=["llama", "sdcli"],
+        choices=["llama", "sdcli", "vllm"],
         default="llama",
-        help="llama = llama-server/llama-cli (default); sdcli = sd-cli for image workloads",
+        help="llama = llama-server/llama-cli (default); sdcli = sd-cli; vllm = single-GPU vllm serve",
     )
     emit.add_argument("--host", default="127.0.0.1")
     emit.add_argument("--port", type=int, default=8080)
@@ -1439,6 +1577,54 @@ def build_parser() -> argparse.ArgumentParser:
         help="allowed CPU list for the job (AllowedCPUs / cpuset.cpus), e.g. 0-7",
     )
     run.add_argument(
+        "--queue",
+        action="store_true",
+        help="if admission is denied, enqueue durably and wait (priority rank then FIFO)",
+    )
+    run.add_argument(
+        "--queue-timeout",
+        type=float,
+        default=None,
+        metavar="S",
+        help="max seconds to wait in the queue before expiry (default: no limit)",
+    )
+    run.add_argument(
+        "--queue-db",
+        metavar="PATH",
+        default=None,
+        help="queue database path (default: store sibling queue.db)",
+    )
+    run.add_argument(
+        "--auto-port",
+        action="store_true",
+        help="allocate a lease-scoped free loopback port and substitute {port} in argv/--ready-url",
+    )
+    run.add_argument(
+        "--port-range",
+        default="8080-8189",
+        metavar="START-END",
+        help="port range for --auto-port (default: 8080-8189)",
+    )
+    run.add_argument(
+        "--port-store",
+        metavar="PATH",
+        default=None,
+        help="port reservation store path (default: store sibling ports.json)",
+    )
+    run.add_argument(
+        "--ready-url",
+        metavar="URL",
+        default=None,
+        help="loopback HTTP readiness URL (2xx = ready); readiness_failed if not ready in time",
+    )
+    run.add_argument(
+        "--ready-timeout",
+        type=float,
+        default=30.0,
+        metavar="S",
+        help="seconds to wait for --ready-url (default: 30)",
+    )
+    run.add_argument(
         "--allow-mixed-vendor",
         action="store_true",
         help="allow a multi-GPU placement spanning vendors (device masking is then advisory)",
@@ -1496,6 +1682,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="calibration state file for --commit (default: state dir calibration.json)",
     )
     calibrate.add_argument("--json", action="store_true")
+
+    queue = sub.add_parser("queue", help="inspect or cancel the durable admission queue")
+    queue_sub = queue.add_subparsers(dest="queue_action", required=True)
+    queue_status = queue_sub.add_parser("status", help="show queue head, counts and entries")
+    _add_store_args(queue_status)
+    queue_status.add_argument(
+        "--db",
+        metavar="PATH",
+        default=None,
+        help="queue database path (default: store sibling queue.db)",
+    )
+    queue_status.add_argument("--json", action="store_true")
+    queue_cancel = queue_sub.add_parser("cancel", help="cancel a still-queued entry")
+    queue_cancel.add_argument("entry_id")
+    _add_store_args(queue_cancel)
+    queue_cancel.add_argument("--db", metavar="PATH", default=None)
+    queue_cancel.add_argument("--reason", default="manual")
+    queue_cancel.add_argument("--json", action="store_true")
+
+    comfy = sub.add_parser(
+        "comfyui", help="local ComfyUI adapter: submit an API-format workflow and poll /history"
+    )
+    comfy_sub = comfy.add_subparsers(dest="comfyui_action", required=True)
+    comfy_submit = comfy_sub.add_parser("submit", help="POST workflow to ComfyUI /prompt")
+    comfy_submit.add_argument("workflow", help="ComfyUI API-format workflow JSON file")
+    comfy_submit.add_argument(
+        "--url", default=DEFAULT_COMFYUI_URL, help="ComfyUI base URL (loopback only)"
+    )
+    comfy_submit.add_argument("--timeout", type=float, default=300.0)
+    comfy_submit.add_argument("--poll-interval", type=float, default=0.5)
+    comfy_submit.add_argument(
+        "--no-wait", action="store_true", help="return right after /prompt without polling history"
+    )
+    comfy_submit.add_argument("--json", action="store_true")
 
     demo = sub.add_parser(
         "demo", help="run synthetic mixed-GPU demo scenarios (no live hardware/state)"
@@ -1564,6 +1784,8 @@ _HANDLERS = {
     "demo": _cmd_demo,
     "explain": _cmd_explain,
     "simulate": _cmd_simulate,
+    "queue": _cmd_queue,
+    "comfyui": _cmd_comfyui,
     "verify-receipt": _cmd_verify_receipt,
     "replay": _cmd_replay,
     "serve": _cmd_serve,
@@ -1607,6 +1829,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ProbeError,
         MiniYamlError,
         EngineProbeError,
+        QueueError,
+        PortError,
+        ComfyUIError,
         ValueError,
         OSError,
     ) as exc:

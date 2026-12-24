@@ -8,9 +8,11 @@ fail-closed and never touch lease or cooldown files.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import os
 import re
+import shutil
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -57,9 +59,11 @@ _TOP_LEVEL_KEYS = frozenset(
         "allowed_engines",
         "allowed_flags",
         "allow_missing_dtypes",
+        "allowed_model_sha256",
+        "allowed_binary_sha256",
     }
 )
-VALID_ENGINES = ("llama", "sdcli")
+VALID_ENGINES = ("llama", "sdcli", "vllm")
 #: argv flags that name a model/file path which must live under allowed_model_roots.
 MODEL_PATH_FLAGS = frozenset(
     {
@@ -114,6 +118,8 @@ class Policy:
     allowed_engines: tuple[str, ...] = ()
     allowed_flags: tuple[str, ...] = ()
     allow_missing_dtypes: bool = False
+    allowed_model_sha256: tuple[str, ...] = ()
+    allowed_binary_sha256: tuple[str, ...] = ()
     version: int = POLICY_VERSION
 
     def __post_init__(self) -> None:
@@ -133,6 +139,14 @@ class Policy:
         if bad_flags:
             raise PolicyError(f"policy: allowed_flags entries must start with '-': {bad_flags!r}")
         object.__setattr__(self, "allowed_flags", flags)
+        for field_name in ("allowed_model_sha256", "allowed_binary_sha256"):
+            digests = tuple(sorted(set(getattr(self, field_name))))
+            for digest in digests:
+                if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                    raise PolicyError(
+                        f"policy: {field_name} entries must be 64-char lowercase hex sha256 digests"
+                    )
+            object.__setattr__(self, field_name, digests)
 
     def to_document(self) -> dict[str, Any]:
         return {
@@ -150,6 +164,8 @@ class Policy:
             "allowed_engines": list(self.allowed_engines),
             "allowed_flags": list(self.allowed_flags),
             "allow_missing_dtypes": self.allow_missing_dtypes,
+            "allowed_model_sha256": list(self.allowed_model_sha256),
+            "allowed_binary_sha256": list(self.allowed_binary_sha256),
         }
 
     def policy_hash(self) -> str:
@@ -210,6 +226,15 @@ def _expect_string_list(data: Mapping[str, Any], key: str) -> tuple[str, ...]:
             raise PolicyError(f"policy: {key} entries must be non-empty strings")
         items.append(entry.strip())
     return tuple(sorted(items))
+
+
+def _expect_hash_list(data: Mapping[str, Any], key: str) -> tuple[str, ...]:
+    items = _expect_string_list(data, key)
+    for item in items:
+        lowered = item.lower()
+        if len(lowered) != 64 or any(ch not in "0123456789abcdef" for ch in lowered):
+            raise PolicyError(f"policy: {key} entries must be 64-char lowercase hex sha256 digests")
+    return tuple(sorted(item.lower() for item in items))
 
 
 def _normalize_root(root: str) -> str:
@@ -304,6 +329,12 @@ def load_policy(path: str | Path) -> Policy:
     allow_missing_dtypes = (
         _expect_bool(data, "allow_missing_dtypes") if "allow_missing_dtypes" in data else False
     )
+    allowed_model_sha256 = (
+        _expect_hash_list(data, "allowed_model_sha256") if "allowed_model_sha256" in data else ()
+    )
+    allowed_binary_sha256 = (
+        _expect_hash_list(data, "allowed_binary_sha256") if "allowed_binary_sha256" in data else ()
+    )
 
     return Policy(
         privacy_tier=privacy_tier,
@@ -319,6 +350,8 @@ def load_policy(path: str | Path) -> Policy:
         allowed_engines=allowed_engines,
         allowed_flags=allowed_flags,
         allow_missing_dtypes=allow_missing_dtypes,
+        allowed_model_sha256=allowed_model_sha256,
+        allowed_binary_sha256=allowed_binary_sha256,
         version=POLICY_VERSION,
     )
 
@@ -499,6 +532,55 @@ def check_model_path(model_path: str, roots: Sequence[str], base_dir: Path) -> t
     )
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def model_file_sha256(path_token: str, base_dir: Path) -> tuple[str | None, str]:
+    """Hash a local model file for allowed_model_sha256; fail closed on errors."""
+    if not path_token.strip():
+        return None, "model path is empty"
+    if _looks_like_url(path_token.strip()):
+        return None, f"cannot hash remote model URL: {sanitize_string(path_token)}"
+    raw = Path(path_token)
+    if any(part == ".." for part in raw.parts):
+        return None, f"model path contains traversal component '..': {sanitize_string(path_token)}"
+    candidate = raw if raw.is_absolute() else base_dir / raw
+    resolved = Path(os.path.realpath(candidate))
+    if not resolved.is_file():
+        return None, f"cannot hash model file (missing or unreadable): {resolved.name}"
+    try:
+        return _sha256_file(resolved), ""
+    except OSError as exc:
+        return None, f"cannot hash model file {resolved.name}: {exc.strerror or 'read error'}"
+
+
+def binary_sha256(token: str, base_dir: Path) -> tuple[str | None, str]:
+    """Hash the engine binary named by argv[0] for allowed_binary_sha256."""
+    if not token.strip():
+        return None, "engine binary token is empty"
+    if "/" in token:
+        candidate = Path(token)
+        if not candidate.is_absolute():
+            candidate = base_dir / candidate
+        resolved = Path(os.path.realpath(candidate))
+    else:
+        found = shutil.which(token, path=os.environ.get("PATH"))
+        if found is None:
+            return None, f"cannot resolve engine binary for hashing: {sanitize_string(token)}"
+        resolved = Path(os.path.realpath(found))
+    if not resolved.is_file():
+        return None, f"engine binary is missing or unreadable: {resolved.name}"
+    try:
+        return _sha256_file(resolved), ""
+    except OSError as exc:
+        return None, f"cannot hash engine binary {resolved.name}: {exc.strerror or 'read error'}"
+
+
 def evaluate_policy(
     policy: Policy,
     topology: Topology,
@@ -575,6 +657,38 @@ def evaluate_policy(
                 violations.append(
                     RuleViolation("allowed_model_roots", sanitize_string(reason), None)
                 )
+
+    if policy.allowed_model_sha256:
+        candidates = list(dict.fromkeys([effective_model_path, *extract_model_paths(argv)]))
+        for candidate_path in candidates:
+            digest, error = model_file_sha256(candidate_path, base)
+            if digest is None:
+                violations.append(
+                    RuleViolation("allowed_model_sha256", sanitize_string(error), None)
+                )
+            elif digest not in policy.allowed_model_sha256:
+                violations.append(
+                    RuleViolation(
+                        "allowed_model_sha256",
+                        f"model {Path(candidate_path).name!r} sha256 {digest[:12]}… is not in "
+                        "allowed_model_sha256",
+                        None,
+                    )
+                )
+
+    if policy.allowed_binary_sha256 and argv:
+        digest, error = binary_sha256(argv[0], base)
+        if digest is None:
+            violations.append(RuleViolation("allowed_binary_sha256", sanitize_string(error), None))
+        elif digest not in policy.allowed_binary_sha256:
+            violations.append(
+                RuleViolation(
+                    "allowed_binary_sha256",
+                    f"engine binary {Path(argv[0]).name!r} sha256 {digest[:12]}… is not in "
+                    "allowed_binary_sha256",
+                    None,
+                )
+            )
 
     requested_precisions = sorted({dtype.strip().lower() for dtype in workload.requires_dtypes})
     for dtype in requested_precisions:

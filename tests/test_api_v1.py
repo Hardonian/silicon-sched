@@ -77,7 +77,7 @@ def test_healthz(api: tuple[str, LeaseManager, Topology]) -> None:
     assert payload["degraded"] is False
     assert payload["probe_error"] is None
     assert payload["service"] == "silicon-sched"
-    assert payload["version"] == "0.7.0"
+    assert payload["version"] == "0.8.0"
 
 
 def test_v1_topology_schema(api: tuple[str, LeaseManager, Topology]) -> None:
@@ -86,7 +86,7 @@ def test_v1_topology_schema(api: tuple[str, LeaseManager, Topology]) -> None:
     status, payload = _request(f"{base}/v1/topology")
     assert status == 200
     assert payload["ok"] is True
-    assert payload["version"] == "0.7.0"
+    assert payload["version"] == "0.8.0"
     topology = payload["topology"]
     assert len(topology["gpus"]) == 3
     first = topology["gpus"][0]

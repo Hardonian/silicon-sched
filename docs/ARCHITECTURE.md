@@ -39,6 +39,10 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
 | `gguf.py` | GGUF v2/v3 header/metadata/tensor-info parser (no tensor data, bounded reads, fail closed), ggml type bits-per-weight, model-aware VRAM budget (weights + KV + compute + context overhead), `Workload` derivation. |
 | `calibration.py` | Local observed-peak calibration state (versioned 0600 atomic JSON): merge peaks per workload, apply `max(derived, observed × 1.10)` to GGUF plans. |
 | `engine_probe.py` | Engine binary probing (`--version`/`--help`, hard timeout), advertised-flag parsing, SHA-256 keyed capability cache, doctor report. |
+| `queue.py` | Durable SQLite WAL admission queue: priority-rank + FIFO ordering, head-only attempts, bounded exponential backoff, owner identity/boot/monotonic expiry pruning, cancel/complete, status. |
+| `ports.py` | Lease-scoped loopback TCP port reservations: flock-protected 0600 JSON store, stale-owner reclamation, bind probe, status/release. |
+| `adapters.py` | Loopback HTTP readiness probe (`wait_for_ready`, `is_http_ready`) and llama health URL helper. |
+| `comfyui.py` | Loopback ComfyUI client: `POST /prompt`, `GET /history/<id>`, completion/error polling; no auth/upload/websocket. |
 | `receipts.py` | Tamper-evident signed audit log: schema 1.1, hash chain, `seq`, `key_id`, `fencing_epoch`, HMAC-SHA256, `O_APPEND` log, verification with `authenticated`, truncation anchors. |
 | `policy.py` | Deterministic TOML policy gate (pre-exec lint): `local_only` (argv + repo flags + env), `allowed_model_roots` for every model path in argv, precision/thermal/offload rules, `deny_by_default` + `allowed_engines` + `allowed_flags`. |
 | `api.py` | Hardened loopback-only `http.server`: timeouts, body limit, content-type, concurrency semaphore, `Host`/`Origin` validation, masking, re-probing topology cache, JSON request logs. |
@@ -276,6 +280,48 @@ cooldown file.**
   unadvertised optional flags with a warning, and refuses when a required
   flag is missing. `doctor --engines` only runs `--version` and reports cache
   state.
+
+### 12. Queue, ports, readiness and adapters (v0.8)
+
+- **Queue (`queue.py`):** SQLite WAL, `0600` DB, `BEGIN IMMEDIATE` writes and
+  `busy_timeout`. Rows hold workload JSON, priority, owner PID + boot-id +
+  start-time, state (`queued`/`granted`/terminal), wall created time, timeout +
+  monotonic deadline, attempts, `not_before_mono`, lease id, reason. Ordering is
+  `CASE priority` rank then `seq`; `attempt()` first prunes (expired when the
+  monotonic deadline passed or boot changed; abandoned when owner PID identity
+  is gone), then only returns an admission result for the head owned by the
+  calling process and past its backoff. A denied head increments attempts and
+  sets `not_before_mono = mono + min(base × 2ⁿ⁻¹, max)`; successful admission
+  marks `granted` with the lease and the runner marks `completed`/`failed`
+  when the supervised run ends. Runner integration only enqueues after an
+  initial `AdmissionDenied` and waits with a bounded sleep loop; `BaseException`
+  cancels the entry. No preemption.
+- **Ports (`ports.py`):** flock-protected JSON (`ports.json`, 0600 atomic
+  write) keyed by port string → `{owner, lease_id, pid, boot_id, pid_starttime,
+  allocated_at}`. Stale entries are reclaimed on allocate/status; the first
+  port in range that is absent and passes a `127.0.0.1` bind probe is reserved.
+  Runner integration allocates after the lease is held, substitutes `{port}` in
+  argv and `--ready-url`, and releases the reservation only when the process
+  tree/scope is verified gone (a surviving tree keeps it reserved).
+- **Readiness (`adapters.py`):** loopback http(s) validation, `http_status`
+  (HTTPError codes returned, connection errors → None), `is_http_ready` (2xx).
+  The runner checks it each supervision loop iteration until ready; if the
+  deadline passes first it stops with `readiness_failed` (exit 143) and the
+  normal terminate/release path runs.
+- **Policy v2:** `allowed_model_sha256` hashes the effective model path plus
+  every model-file flag in argv; `allowed_binary_sha256` hashes argv[0] resolved
+  via PATH or relative to `base_dir`; both fail closed on missing/unreadable
+  files. `VALID_ENGINES` includes `vllm`.
+- **vLLM adapter:** `codegen._generate_vllm_command` requires a single selected
+  GPU, no RAM-offload receipt and a non-image workload; emits `vllm serve`
+  with host/port/max-model-len and derived `gpu-memory-utilization`;
+  `--probe-engine` rejects vllm (serve flags are not probed).
+- **ComfyUI adapter:** `comfyui.py` validates loopback http(s), posts
+  `{prompt, client_id}` to `/prompt`, requires a non-empty `prompt_id`, polls
+  `/history/<id>` until `status.completed`/outputs or `status_str=error`, with
+  timeout handling. CLI `comfyui submit` wires load → submit → optional wait.
+- **HTTP API:** unchanged in v0.8 (no new endpoints); redaction tests remain
+  the gate for any future endpoint.
 
 ## Exit codes (CLI)
 

@@ -169,7 +169,7 @@ def test_receipt_build_rejects_bad_engine() -> None:
     workload = get_preset("image-gguf-safe")
     placement = plan_placement(topology, workload)
     with pytest.raises(ReceiptError, match="engine"):
-        build_receipt(topology=topology, workload=workload, receipt=placement, engine="vllm")
+        build_receipt(topology=topology, workload=workload, receipt=placement, engine="bogus")
 
 
 def test_signing_verification_and_tamper_detection() -> None:

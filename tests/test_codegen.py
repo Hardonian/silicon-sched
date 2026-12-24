@@ -254,7 +254,7 @@ def test_sdcli_refuses_non_image_workloads_and_bad_engine(frank: Topology) -> No
     assert refused.ok is False
     assert any("image workloads only" in reason for reason in refused.refusal_reasons)
     with pytest.raises(ValueError, match="engine"):
-        generate_command(receipt, workload, frank, engine="vllm")
+        generate_command(receipt, workload, frank, engine="bogus")
 
 
 def test_cli_emit_cmd_sdcli_and_refusal(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:

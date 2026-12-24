@@ -59,6 +59,20 @@ What v0.5.x actually enforces (each covered by tests):
   user's engine binary with `--version`/`--help` under a hard 3 s timeout;
   capability caches and calibration state are `0600` atomic JSON and corrupt
   state fails closed (cache is treated as disposable and rewritten).
+- **Queue, ports and readiness.** The admission queue is a `0600` SQLite WAL
+  database (local filesystem; `busy_timeout`, `BEGIN IMMEDIATE` transactions);
+  ordering is priority rank then FIFO sequence and only the head may attempt.
+  Port reservations are a `0600` flock-protected JSON store keyed by lease/PID
+  with stale-owner reclamation; the pre-return bind probe is userspace (TOCTOU
+  window documented). `--ready-url` is loopback http(s)-only. Queue entries and
+  port reservations are coordination state, not security boundaries.
+- **ComfyUI adapter.** Loopback-only `POST /prompt` + `GET /history/<id>`
+  client (stdlib urllib); no authentication, upload, websocket or non-loopback
+  access. Workflows are submitted as given; server-side execution is the
+  ComfyUI instance's responsibility.
+- **Policy v2 hashes.** `allowed_model_sha256` / `allowed_binary_sha256` hash
+  local files (SHA-256, streaming) before evaluation; unreadable/missing files
+  fail closed when configured. Same userspace TOCTOU as path checks.
 - **Secret scrubbing.** `--api-key`, `--hf-token`, `--token`, `--password`,
   `Authorization:` headers, `Bearer`/`Basic` tokens, URL `user:pass@`
   credentials, `-p`/`--prompt` values and known secret shapes are redacted from
@@ -112,6 +126,11 @@ Explicit non-goals / out of scope:
   moved into the scope) is not contained by that scope. `systemd` mode requires
   a reachable `systemd --user` manager; without it `auto` degrades to
   `cgroupfs` or `none` and warns.
+- **Admission/port coordination is userspace.** The SQLite queue, port store
+  and readiness probe coordinate cooperating jobs on one host; they do not
+  prevent a non-participating process from binding a port or starting GPU work.
+  ComfyUI/vLLM adapters do not add sandboxing; the HTTP API remains frozen and
+  loopback-only.
 - **Userspace TOCTOU.** Model path checks happen before `exec`; the engine
   reopens paths itself. There is no `openat2`/fd-passing to external binaries.
 - **Receipt provenance.** Same-host HMAC proves integrity to a holder of the

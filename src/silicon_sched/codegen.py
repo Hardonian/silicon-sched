@@ -24,7 +24,7 @@ from .models import GPUDevice, PlacementReceipt, Topology, Workload
 from .scheduler import DEFAULT_HORIZON_MIN
 
 BINARIES = ("llama-server", "llama-cli")
-ENGINES = ("llama", "sdcli")
+ENGINES = ("llama", "sdcli", "vllm")
 SD_DTYPE_AVOID = ("fp8", "bf16")
 
 
@@ -136,6 +136,7 @@ _BOOL_FLAGS = frozenset({"--cpu-moe"})
 _FLAG_ALIASES: dict[str, tuple[str, ...]] = {"-m": ("--model",), "--model": ("-m",)}
 _REQUIRED_LLAMA_FLAGS = ("-m", "--ctx-size", "--n-gpu-layers")
 _REQUIRED_SDCLI_FLAGS = ("-m", "--width", "--height", "--steps", "--cfg-scale", "-o")
+_REQUIRED_VLLM_FLAGS = ("--host", "--port", "--max-model-len", "--gpu-memory-utilization")
 
 
 def _flag_groups(tokens: Sequence[str]) -> list[tuple[str | None, tuple[str, ...]]]:
@@ -222,6 +223,17 @@ def generate_command(
             workload,
             topology,
             model_path=model_path,
+            allow_mixed_vendor=allow_mixed_vendor,
+            supported_flags=supported_flags,
+        )
+    if engine == "vllm":
+        return _generate_vllm_command(
+            receipt,
+            workload,
+            topology,
+            model_path=model_path,
+            host=host,
+            port=port,
             allow_mixed_vendor=allow_mixed_vendor,
             supported_flags=supported_flags,
         )
@@ -488,5 +500,108 @@ def _generate_sdcli_command(
         warnings=tuple(warnings),
         refusal_reasons=(),
         engine="sdcli",
+        environment=dict(visibility_env),
+    )
+
+
+def _generate_vllm_command(
+    receipt: PlacementReceipt,
+    workload: Workload,
+    topology: Topology,
+    *,
+    model_path: str | None = None,
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    allow_mixed_vendor: bool = False,
+    supported_flags: frozenset[str] | None = None,
+) -> CommandPlan:
+    """Emit a single-GPU ``vllm serve`` command (v0.8 adapter)."""
+    profile = _resolve_prompt_profile(workload)
+
+    def refuse(reasons: list[str]) -> CommandPlan:
+        return CommandPlan(
+            ok=False,
+            mode="vllm",
+            profile=profile,
+            mtp_enabled=False,
+            argv=(),
+            shell_line="",
+            warnings=(),
+            refusal_reasons=_dedupe(reasons, receipt.advice or "placement rejected"),
+            engine="vllm",
+        )
+
+    if not (1 <= port <= 65535):
+        raise ValueError(f"port must be 1..65535, got {port}")
+    if workload.kind == "image":
+        return refuse(["vllm engine supports llm/moe_hybrid workloads only, got kind='image'"])
+    if not receipt.ok or not receipt.selected_uuids:
+        return refuse(_receipt_refusal_reasons(receipt))
+    if receipt.mode == "gpu_plus_ram_offload":
+        return refuse(["vllm adapter does not support GPU+RAM offload placements"])
+    selected, refusal = _selected_devices(receipt, workload, topology)
+    if len(selected) != 1:
+        refusal.append(
+            f"vllm adapter supports single-GPU placements only in v0.8 "
+            f"(placement selects {len(selected)} GPU(s)); use llama for splits"
+        )
+        return refuse(refusal)
+    try:
+        visibility_env, vis_warnings = build_visibility_env(
+            selected, allow_mixed_vendor=allow_mixed_vendor
+        )
+    except ValueError as exc:
+        return refuse([str(exc)])
+    if refusal:
+        return refuse(refusal)
+    gpu = selected[0]
+    total_mib = max(gpu.vram_total_mib, 1)
+    utilization = (workload.vram_required_mib + gpu.reserve_mib) / total_mib
+    utilization = min(0.95, max(utilization, 0.05))
+    warnings = list(vis_warnings)
+    warnings.append(
+        "vllm --gpu-memory-utilization is derived from (vram_required + reserve) / "
+        "gpu_total and capped at 0.95; verify against measured peaks after calibration."
+    )
+    if utilization >= 0.95:
+        warnings.append(
+            "vllm --gpu-memory-utilization hit the 0.95 cap; the placement may not "
+            "leave enough headroom for KV cache growth."
+        )
+    argv: list[str] = [
+        "vllm",
+        "serve",
+        model_path or workload.model_path,
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--max-model-len",
+        str(workload.ctx_size),
+        "--gpu-memory-utilization",
+        f"{utilization:.2f}",
+    ]
+    if supported_flags is not None:
+        argv, dropped, missing = _apply_supported_flags(argv, supported_flags, _REQUIRED_VLLM_FLAGS)
+        if missing:
+            return refuse(
+                ["engine binary lacks required flag(s): " + ", ".join(sorted(set(missing)))]
+            )
+        if dropped:
+            warnings.append(
+                "omitted flags not advertised by the engine binary: "
+                + ", ".join(sorted(set(dropped)))
+            )
+    argv_tuple = tuple(argv)
+    return CommandPlan(
+        ok=True,
+        mode="vllm",
+        profile=profile,
+        mtp_enabled=False,
+        argv=argv_tuple,
+        shell_line=_shell_line(visibility_env, argv_tuple),
+        warnings=tuple(warnings),
+        refusal_reasons=(),
+        engine="vllm",
         environment=dict(visibility_env),
     )

@@ -32,11 +32,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .adapters import DEFAULT_READY_TIMEOUT_S, is_http_ready, validate_loopback_http_url
 from .capabilities import build_visibility_env
 from .containment import ContainmentError, Scope, open_scope
 from .lease import LeaseManager
 from .models import AdmissionDenied, GPUDevice, Lease, Topology, Workload
+from .ports import DEFAULT_PORTS_PATH, PortError, PortManager
 from .probe import ProbeError, probe_live_outcome
+from .queue import QueueManager
 from .telemetry import RunTelemetryRecord, TelemetryRecorder, device_alias, device_class
 
 TelemetryFn = Callable[[], Sequence[GPUDevice]]
@@ -101,6 +104,8 @@ class RunResult:
     containment: dict[str, Any] = field(default_factory=dict)
     binary: dict[str, Any] = field(default_factory=dict)
     wait_status: dict[str, Any] = field(default_factory=dict)
+    port: int | None = None
+    queue_entry_id: str | None = None
 
 
 def build_child_env(
@@ -388,11 +393,86 @@ def run_supervised(
     containment_cpuset: str | None = None,
     containment_cgroup_root: str | Path | None = None,
     containment_unit: str | None = None,
+    queue: QueueManager | None = None,
+    queue_timeout_s: float | None = None,
+    auto_port: bool = False,
+    port_range: tuple[int, int] = (8080, 8189),
+    port_store: str | Path | None = None,
+    ready_url: str | None = None,
+    ready_timeout_s: float = DEFAULT_READY_TIMEOUT_S,
 ) -> RunResult:
     """Run ``command`` under a lease with fail-closed supervision."""
     if not command:
         raise ValueError("run_supervised requires a non-empty command")
+    if auto_port and not any("{port}" in arg for arg in command):
+        raise ValueError("auto_port requires a {port} placeholder in the command")
+    if auto_port and len(port_range) != 2:
+        raise ValueError("port_range must be a (start, end) tuple")
+    if ready_url is not None:
+        validate_loopback_http_url(
+            ready_url.replace("{port}", "65535") if auto_port else ready_url,
+            label="ready_url",
+        )
+    warnings: list[str] = []
     acquired = manager.acquire(workload, topology, command=list(command))
+    queue_entry_id: str | None = None
+    if isinstance(acquired, AdmissionDenied) and queue is not None:
+        if queue_timeout_s is not None and queue_timeout_s <= 0:
+            raise ValueError("queue_timeout_s must be > 0")
+        entry = queue.submit(workload, owner_pid=os.getpid(), timeout_s=queue_timeout_s)
+        queue_entry_id = entry.id
+        warnings.append(f"admission denied; queued as {entry.id} (priority={entry.priority})")
+        queue_deadline = (
+            None if queue_timeout_s is None else float(mono_fn()) + float(queue_timeout_s)
+        )
+        try:
+            while True:
+                if queue_deadline is not None and float(mono_fn()) >= queue_deadline:
+                    queue.complete(entry.id, state="expired", reason="queue_wait_timeout")
+                    return RunResult(
+                        exit_code=3,
+                        lease_id="",
+                        selected_uuids=(),
+                        stop_reason="queue_timeout",
+                        duration_s=0.0,
+                        released=False,
+                        warnings=tuple(warnings),
+                        queue_entry_id=entry.id,
+                    )
+                attempt = queue.attempt(entry.id, manager, topology, command=list(command))
+                if attempt.lease is not None:
+                    acquired = attempt.lease
+                    break
+                if attempt.status not in ("denied", "waiting"):
+                    if attempt.status == "expired" and queue_timeout_s is not None:
+                        return RunResult(
+                            exit_code=3,
+                            lease_id="",
+                            selected_uuids=(),
+                            stop_reason="queue_timeout",
+                            duration_s=0.0,
+                            released=False,
+                            warnings=tuple(warnings),
+                            queue_entry_id=entry.id,
+                        )
+                    return RunResult(
+                        exit_code=2,
+                        lease_id="",
+                        selected_uuids=(),
+                        stop_reason=f"queue_{attempt.status}",
+                        duration_s=0.0,
+                        released=False,
+                        warnings=(*warnings, attempt.reason),
+                        denied=attempt.denied,
+                        queue_entry_id=entry.id,
+                    )
+                wait_s = max(attempt.wait_s, 0.01)
+                if queue_deadline is not None:
+                    wait_s = min(wait_s, max(queue_deadline - float(mono_fn()), 0.0))
+                time.sleep(min(wait_s, 0.25))
+        except BaseException:
+            queue.complete(entry.id, state="cancelled", reason="interrupted")
+            raise
     if isinstance(acquired, AdmissionDenied):
         return RunResult(
             exit_code=2,
@@ -402,11 +482,26 @@ def run_supervised(
             duration_s=0.0,
             released=False,
             denied=acquired,
+            queue_entry_id=queue_entry_id,
         )
 
     lease = acquired
     gpu_by_uuid = {gpu.uuid: gpu for gpu in topology.gpus}
-    warnings: list[str] = []
+    run_command = list(command)
+    port_manager_obj: PortManager | None = None
+    port_owner = ""
+    allocated_port: int | None = None
+    effective_ready_url: str | None = None
+
+    def _finish_queue(state: str, reason: str) -> None:
+        if queue_entry_id is not None and queue is not None:
+            queue.complete(queue_entry_id, state=state, reason=reason)
+
+    def _release_port() -> None:
+        if port_manager_obj is not None and allocated_port is not None:
+            with contextlib.suppress(PortError):
+                port_manager_obj.release(owner=port_owner)
+
     selected_gpus = [gpu_by_uuid[uuid] for uuid in lease.uuids if uuid in gpu_by_uuid]
     try:
         visibility_env, vis_warnings = build_visibility_env(
@@ -414,6 +509,7 @@ def run_supervised(
         )
     except ValueError as exc:
         manager.release(lease.lease_id, reason="mixed_vendor_refused", healthy=False)
+        _finish_queue("failed", "mixed_vendor_refused")
         return RunResult(
             exit_code=2,
             lease_id=lease.lease_id,
@@ -422,6 +518,7 @@ def run_supervised(
             duration_s=0.0,
             released=True,
             warnings=(str(exc),),
+            queue_entry_id=queue_entry_id,
         )
     warnings.extend(vis_warnings)
     env = build_child_env(
@@ -434,6 +531,7 @@ def run_supervised(
         denial = pre_spawn()
         if denial:
             manager.release(lease.lease_id, reason="policy_denied", healthy=False)
+            _finish_queue("failed", "policy_denied")
             return RunResult(
                 exit_code=2,
                 lease_id=lease.lease_id,
@@ -442,11 +540,45 @@ def run_supervised(
                 duration_s=0.0,
                 released=True,
                 warnings=(denial,),
+                queue_entry_id=queue_entry_id,
             )
 
-    binary_info = _binary_fingerprint(command)
-    if not _executable_available(command[0], env):
+    if auto_port:
+        port_manager_obj = PortManager(
+            port_store if port_store is not None else DEFAULT_PORTS_PATH,
+            range_start=port_range[0],
+            range_end=port_range[1],
+        )
+        port_owner = f"lease:{lease.lease_id}:pid:{os.getpid()}"
+        try:
+            allocated_port = port_manager_obj.allocate(owner=port_owner, lease_id=lease.lease_id)
+        except PortError as exc:
+            manager.release(lease.lease_id, reason="port_unavailable", healthy=False)
+            _finish_queue("failed", "port_unavailable")
+            return RunResult(
+                exit_code=1,
+                lease_id=lease.lease_id,
+                selected_uuids=lease.uuids,
+                stop_reason="port_unavailable",
+                duration_s=0.0,
+                released=True,
+                warnings=(str(exc),),
+                fencing_epoch=lease.fencing_epoch,
+                queue_entry_id=queue_entry_id,
+            )
+        run_command = [arg.replace("{port}", str(allocated_port)) for arg in run_command]
+    if ready_url is not None:
+        effective_ready_url = (
+            ready_url.replace("{port}", str(allocated_port))
+            if allocated_port is not None
+            else ready_url
+        )
+
+    binary_info = _binary_fingerprint(run_command)
+    if not _executable_available(run_command[0], env):
+        _release_port()
         manager.release(lease.lease_id, reason="spawn_error", healthy=False)
+        _finish_queue("failed", "spawn_error")
         return RunResult(
             exit_code=1,
             lease_id=lease.lease_id,
@@ -454,17 +586,19 @@ def run_supervised(
             stop_reason="spawn_error",
             duration_s=0.0,
             released=True,
-            warnings=(f"spawn failed: executable not found: {command[0]}",),
+            warnings=(f"spawn failed: executable not found: {run_command[0]}",),
             fencing_epoch=lease.fencing_epoch,
             containment={"backend": "none", "enforced": False},
             binary=binary_info,
             wait_status={},
+            port=allocated_port,
+            queue_entry_id=queue_entry_id,
         )
 
     scope: Scope | None = None
     try:
         scope = open_scope(
-            list(command),
+            run_command,
             backend=containment,
             memory_max_mib=containment_memory_max_mib,
             pids_max=containment_pids_max,
@@ -474,7 +608,9 @@ def run_supervised(
             unit=containment_unit,
         )
     except ContainmentError as exc:
+        _release_port()
         manager.release(lease.lease_id, reason="containment_failed", healthy=False)
+        _finish_queue("failed", "containment_failed")
         return RunResult(
             exit_code=1,
             lease_id=lease.lease_id,
@@ -485,9 +621,11 @@ def run_supervised(
             warnings=(f"containment failed: {exc}",),
             fencing_epoch=lease.fencing_epoch,
             containment={"backend": containment, "enforced": False, "error": str(exc)},
+            port=allocated_port,
+            queue_entry_id=queue_entry_id,
         )
     warnings.extend(scope.warnings)
-    spawn_argv = scope.argv if scope is not None else list(command)
+    spawn_argv = scope.argv if scope is not None else list(run_command)
     spawn_env = dict(env)
     if scope is not None and scope.backend == "systemd":
         # Only the launcher (systemd-run) needs the session bus; the service
@@ -544,6 +682,7 @@ def run_supervised(
                     )
             last_heartbeat = float(now_fn())
             consecutive_failures = 0
+            ready = effective_ready_url is None
             while True:
                 rc = proc.poll()
                 if rc is not None:
@@ -553,6 +692,11 @@ def run_supervised(
                 if max_seconds is not None and now_mono - started_mono >= max_seconds:
                     stop_reason = "timeout"
                     break
+                if not ready and effective_ready_url is not None:
+                    if now_mono - started_mono >= ready_timeout_s:
+                        stop_reason = "readiness_failed"
+                        break
+                    ready = is_http_ready(effective_ready_url, timeout_s=0.25)
                 if telemetry_fn is not None:
                     try:
                         samples: Sequence[GPUDevice] = telemetry_fn()
@@ -625,6 +769,14 @@ def run_supervised(
         else:
             stop_reason = "process_tree_survived"
             released = False
+        if tree_clean:
+            _release_port()
+        _finish_queue(
+            "completed"
+            if (tree_clean and stop_reason == "exited" and exit_code == 0)
+            else "failed",
+            stop_reason,
+        )
         if scope is not None:
             cleanup_warnings.extend(scope.cleanup())
         if pidfd is not None:
@@ -674,4 +826,6 @@ def run_supervised(
         containment=scope.describe() if scope is not None else {"backend": "none"},
         binary=binary_info,
         wait_status=wait_status,
+        port=allocated_port,
+        queue_entry_id=queue_entry_id,
     )

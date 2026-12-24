@@ -7,16 +7,18 @@ memory physics, engine-native supervision, and a verifiable audit trail.
 **Not:** a cluster scheduler, a model server, a multi-tenant cloud platform, or
 a security boundary against root.
 
-Current state: v0.7.0 (single-host placement planner + lease-managed supervised
+Current state: v0.8.0 (single-host placement planner + lease-managed supervised
 launcher with cgroup v2 containment, stale-scope fencing, GGUF-derived VRAM
-budgets, calibration state and engine capability probing; stdlib runtime,
-NVIDIA capability matrix, hardened loopback API, signed audit log). Known P1
-gaps from the v0.4.0 red-team audit are the spine of this roadmap: queue
-semantics, serving adapters, off-host signatures.
+budgets, calibration state, engine capability probing, durable admission queue,
+lease-scoped port allocation, loopback readiness checks, policy v2 hash
+allowlists and single-GPU vLLM / ComfyUI adapters; stdlib runtime, NVIDIA
+capability matrix, hardened loopback API, signed audit log). Known gaps are the
+spine of this roadmap: off-host signatures, observability, agent-native
+ecosystem.
 
-Status: **v0.7.0 shipped** (model physics). Next cut: v0.8.0 (queue, policy v2,
-serving adapters: llama-server health/port allocation, vLLM/ComfyUI adapters,
-HTTP freeze/unix-socket decision).
+Status: **v0.8.0 shipped** (queue, policy v2, serving adapters). Next cut:
+v0.9.0 (Ed25519 off-host signing + transparency anchors, Prometheus/OTel
+export, stdio MCP server, PyPI trusted publishing/SLSA, systemd user units).
 
 ## Strategy
 

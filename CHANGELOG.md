@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented here.
 
+## [0.8.0] - 2026-12-23
+
+### Added
+
+- **Durable admission queue (`queue.py`)**: SQLite WAL, `0600`,
+  priority-rank + FIFO ordering, head-only attempts with bounded exponential
+  backoff, monotonic timeout expiry, owner identity/boot abandonment, cancel/
+  complete, `queue status`/`queue cancel` CLI, and `run --queue
+  [--queue-timeout S] [--queue-db PATH]`.
+- **Lease-scoped ports (`ports.py`)**: `run --auto-port [--port-range
+  START-END] [--port-store PATH]` with `{port}` substitution in argv and
+  `--ready-url`, stale-owner reclamation, release-after-tree-cleanup, receipt
+  `port` field.
+- **Loopback HTTP readiness (`adapters.py`)**: `run --ready-url URL
+  [--ready-timeout S]` → `stop_reason=readiness_failed` when not 2xx in time.
+- **Policy v2 (`policy.py`)**: `allowed_model_sha256`,
+  `allowed_binary_sha256`, `vllm` engine, fail-closed hashing.
+- **Single-GPU vLLM adapter** (`emit-cmd --engine vllm`, `plan --emit-cmd
+  --engine vllm`).
+- **ComfyUI adapter (`comfyui.py`)**: `comfyui submit WORKFLOW.json` posts
+  `/prompt` and polls `/history/<id>` (loopback only).
+
+### Changed
+
+- `run` accepts queue/port/readiness options; `run --json` includes `port` and
+  `queue_entry_id`; exit mapping adds queue/readiness reasons.
+- Receipts gain optional hashed `port`; `RUN` engine detection recognizes
+  `vllm`; CLI catches queue/port/ComfyUI errors as input errors (exit 4).
+
 ## [0.7.0] - 2026-12-23
 
 ### Added

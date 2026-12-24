@@ -44,7 +44,7 @@ SUPPORTED_SCHEMA_VERSIONS = ("1.0", "1.1")
 RECEIPT_KEY_ENV = "SILICON_SCHED_RECEIPT_KEY"
 SIGNATURE_ALG = "hmac-sha256"
 NO_POLICY_HASH = sha256_hex(canonical_json({"policy": "none"}))
-ENGINES = ("llama", "sdcli")
+ENGINES = ("llama", "sdcli", "vllm")
 REQUIRED_FIELDS = (
     "schema_version",
     "receipt_id",
@@ -265,6 +265,7 @@ def build_receipt(
     containment: Mapping[str, Any] | None = None,
     binary: Mapping[str, Any] | None = None,
     wait_status: Mapping[str, Any] | None = None,
+    port: int | None = None,
 ) -> dict[str, Any]:
     """Build a complete, hashed receipt document (unsigned until signing)."""
     if engine not in ENGINES:
@@ -311,6 +312,8 @@ def build_receipt(
         doc["binary"] = sanitize_data(dict(binary))
     if wait_status is not None:
         doc["wait_status"] = sanitize_data(dict(wait_status))
+    if port is not None:
+        doc["port"] = int(port)
     doc["receipt_hash"] = compute_receipt_hash(doc)
     return doc
 
