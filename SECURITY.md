@@ -89,6 +89,16 @@ What v0.5.x actually enforces (each covered by tests):
   paths, hostnames or GPU identifiers); OTLP export requires loopback unless
   `--allow-non-loopback`. The stdio MCP server is read-only (no execution, no
   lease mutation, no file path arguments); stdout carries protocol JSON only.
+- **Lease API redaction.** `GET /v1/leases` and `/status` mask GPU ids,
+  fencing epochs, containment roots and command previews, and drop lease-store/
+  cooldown filesystem paths (`store`, `cooldown_file`) — never exposed over
+  HTTP. (Found and fixed by the v1.0 live-probe audit.)
+- **Receipt verification API.** `POST /v1/verify-receipt` without a bearer token
+  and without `public_key` strips signatures and performs structural verification
+  only (no HMAC oracle). Supplying `public_key` verifies Ed25519 receipts only
+  against that caller-pinned key; malformed keys fail verification, and wrapper
+  objects with unknown fields or non-string keys are rejected (400). HMAC
+  verification still requires the bearer token and the host key.
 - **Secret scrubbing.** `--api-key`, `--hf-token`, `--token`, `--password`,
   `Authorization:` headers, `Bearer`/`Basic` tokens, URL `user:pass@`
   credentials, `-p`/`--prompt` values and known secret shapes are redacted from
@@ -149,7 +159,10 @@ Explicit non-goals / out of scope:
   rewrites when a copy is kept off-host or externally timestamped. The MCP
   stdio server relies on local process trust (no auth layer) and is read-only;
   metrics are counts only. `publish.yml` is manual (`publish=false` default)
-  and requires PyPI trusted-publisher + `pypi` environment setup.
+  and requires PyPI trusted-publisher + `pypi` environment setup. Release
+  workflows create GitHub build-provenance attestations for `dist/*` alongside
+  `SHA256SUMS.txt`; verify them with `gh attestation verify <file> -R
+  Hardonian/silicon-sched`.
 - **Admission/port coordination is userspace.** The SQLite queue, port store
   and readiness probe coordinate cooperating jobs on one host; they do not
   prevent a non-participating process from binding a port or starting GPU work.

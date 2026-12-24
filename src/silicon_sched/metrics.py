@@ -49,7 +49,6 @@ def collect_metrics(
     queue_path = queue_db_path or str(store.store_path.with_name("queue.db"))
     queue_counts: dict[str, int] = {}
     queue_queued = 0
-    head = None
     if os.path.exists(queue_path):
         try:
             queue_status = QueueManager(queue_path).status(limit=1)
@@ -57,7 +56,6 @@ def collect_metrics(
             raise MetricsError(f"queue metrics unavailable: {exc}") from exc
         queue_counts = {str(k): int(v) for k, v in queue_status.get("counts", {}).items()}
         queue_queued = int(queue_status.get("queued", 0))
-        head = queue_status.get("head")
     port_path = port_store_path or str(store.store_path.with_name("ports.json"))
     reserved_ports = 0
     if os.path.exists(port_path):
@@ -78,7 +76,6 @@ def collect_metrics(
         },
         "queue": {
             "queued": queue_queued,
-            "head": head,
             "counts": dict(sorted(queue_counts.items())),
         },
         "ports": {"reserved": reserved_ports},

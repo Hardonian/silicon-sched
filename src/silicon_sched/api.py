@@ -10,7 +10,8 @@ Endpoints:
 * ``POST /plan`` / ``POST /v1/plan`` -> dry-run placement from workload JSON body
 * ``GET /v1/policy``     -> policy hash + document
 * ``GET /metrics``       -> Prometheus text metrics (counts only, redacted)
-* ``POST /v1/verify-receipt`` -> structural/hash-chain verification (HMAC only with bearer token)
+* ``POST /v1/verify-receipt`` -> structural/hash-chain verification (HMAC with
+  bearer token; Ed25519 with a pinned ``public_key`` supplied in the request)
 
 Hardening: 5 s socket timeout, bounded request body (default 64 KiB), required
 ``Content-Type: application/json`` on POST, a concurrency semaphore returning
@@ -281,6 +282,9 @@ class _Handler(BaseHTTPRequestHandler):
                 }
             redacted_leases.append(clean)
         redacted = dict(status)
+        # Never expose filesystem paths (store/cooldown locations) over HTTP.
+        redacted.pop("store", None)
+        redacted.pop("cooldown_file", None)
         redacted["leases"] = redacted_leases
         epochs = redacted.get("fencing_epochs")
         if isinstance(epochs, Mapping):
@@ -504,12 +508,21 @@ class _Handler(BaseHTTPRequestHandler):
             raise _InputError(f"invalid workload: {exc}") from exc
 
     def _verify_receipt_payload(self, body: Any) -> dict[str, Any]:
+        public_key: str | None = None
         if isinstance(body, dict):
             if "receipts" in body:
+                unknown = sorted(set(body) - {"receipts", "public_key"})
+                if unknown:
+                    raise _InputError(f"unknown field(s) in verify request: {', '.join(unknown)}")
                 raw_receipts = body["receipts"]
                 if not isinstance(raw_receipts, list) or not raw_receipts:
                     raise _InputError("receipts must be a non-empty list of receipt objects")
                 receipts = raw_receipts
+                if "public_key" in body:
+                    candidate = body["public_key"]
+                    if not isinstance(candidate, str):
+                        raise _InputError("public_key must be a 64-character hex string")
+                    public_key = candidate
             else:
                 receipts = [body]
         elif isinstance(body, list) and body:
@@ -523,7 +536,11 @@ class _Handler(BaseHTTPRequestHandler):
             expected = f"Bearer {self.ctx.api_token}"
             if not hmac.compare_digest(authorization, expected):
                 raise _AuthError("missing or invalid bearer token")
-            result = verify_receipts(receipts, key=signing_key_from_env())
+            result = verify_receipts(receipts, key=signing_key_from_env(), public_key=public_key)
+        elif public_key is not None:
+            # Public-key verification uses no host secret; the caller pins the
+            # Ed25519 public key, so no HMAC verification oracle is exposed.
+            result = verify_receipts(receipts, key=None, public_key=public_key)
         else:
             # No bearer token configured: structural/hash-chain verification only.
             # Signatures are ignored rather than checked against the host key, so

@@ -723,6 +723,21 @@ def _cmd_lease(args: argparse.Namespace) -> int:
         reaped = manager.reap()
         print(_json_dump({"ok": True, "count": len(reaped), "reaped": reaped}))
         return EXIT_OK
+    if action == "migrate":
+        report = manager.migrate()
+        if getattr(args, "json", False):
+            print(_json_dump(report))
+        elif report["migrated"]:
+            print(
+                f"migrated lease store v{report['from_version']} -> v{report['to_version']} "
+                f"({report['leases']} lease(s); backup={report['backup']})"
+            )
+        else:
+            print(
+                f"lease store already at v{report['to_version']} "
+                f"({report['leases']} lease(s)); nothing to migrate"
+            )
+        return EXIT_OK
     if action == "acquire":
         workload = _resolve_workload(args.workload, config)
         topology = _resolve_topology(args.topology, config)
@@ -1079,6 +1094,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "wait_status": result.wait_status,
         "port": result.port,
         "queue_entry_id": result.queue_entry_id,
+        "process_tree_alive": result.process_tree_alive,
         "warnings": list(result.warnings),
     }
     if policy_decision is not None:
@@ -1691,6 +1707,11 @@ def build_parser() -> argparse.ArgumentParser:
     lease_reap = lease_sub.add_parser("reap", help="reap dead-PID and TTL-expired leases")
     _add_store_args(lease_reap)
     lease_reap.add_argument("--json", action="store_true")
+    lease_migrate = lease_sub.add_parser(
+        "migrate", help="back up and upgrade a legacy lease store to the current schema"
+    )
+    _add_store_args(lease_migrate)
+    lease_migrate.add_argument("--json", action="store_true")
 
     run = sub.add_parser(
         "run", help="run a command under a lease: run <workload> [opts] -- <cmd...>"

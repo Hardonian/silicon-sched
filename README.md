@@ -26,6 +26,54 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
                                           └──► serve    ──► hardened loopback /v1/* API
 ```
 
+## What's new in 1.0.0 (production single-host)
+
+v1.0 declares the single-host control plane production-ready and closes the
+remaining operational/compatibility gaps.
+
+- **Compatibility and migration contract:** [`docs/MIGRATION.md`](docs/MIGRATION.md)
+  documents the 1.x stability promise (CLI, exit codes, loopback API, policy
+  schema 1, receipt schema 1.0/1.1, versioned state formats), upgrade and
+  rollback steps, and the new `silicon-sched lease migrate [--json]` command:
+  backs up a legacy store (`<store>.v<from>.bak`, `0600`; bare lists use v0),
+  upgrades it atomically to store version 2, refuses conflicting backups or
+  corrupt stores, and is idempotent on current stores.
+- **Support matrix:** [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) states
+  tested vs modeled scope: Linux single-host supported; NVIDIA sm_60–sm_120
+  modeled/validated reference caps; AMD/Intel/Apple matrix/probe only and
+  explicitly labeled as not hardware-validated; containment, engine and
+  adapter support table.
+- **API Ed25519 verification:** `POST /v1/verify-receipt` accepts
+  `{"receipts": [...], "public_key": "<64-hex>"}` to verify Ed25519 receipts
+  without a bearer token (public key is caller-pinned; no HMAC oracle).
+  Unknown wrapper fields and non-string keys return 400; bearer-token HMAC
+  behavior is unchanged.
+- **Release provenance:** the tag release workflow now creates GitHub artifact
+  attestations (`actions/attest-build-provenance`) for `dist/*` in addition to
+  `SHA256SUMS.txt`.
+- **Release gate + audits:** `scripts/verify_release.sh` chains
+  `verify_all.sh`, `verify_package.sh`, `scripts/audit_examples.sh` and
+  `scripts/bench_plan.py --budget-ms 50`. `audit_examples.sh` exercises every
+  bundled workload/config and core read-only commands (the audit caught and
+  fixed stale example workload references in the initial gate).
+  `bench_plan.py` measures deterministic placement latency (p95 budget < 50 ms;
+  reference run p95 ≈ 0.04 ms).
+- **Invariants and chaos tests:** randomized placement/admission property
+  checks (determinism, selected-capacity bounds, lease allocations within
+  usable VRAM), SIGKILL owner reaping, SIGSTOP owner still holds the lease,
+  and wall-clock jump vs monotonic TTL expiry.
+- **Docs/examples audit:** README/CLI reference refreshed; examples audit is
+  part of the release gate; metrics snapshots are strictly count-only (queue
+  head id removed from the metrics snapshot; use `queue status`).
+
+```bash
+# Release gate (tests, package smoke, examples audit, p95 plan latency)
+bash scripts/verify_release.sh
+
+# Upgrade a legacy lease store explicitly (backup + atomic rewrite)
+silicon-sched lease migrate --json
+```
+
 ## What's new in 0.9.0 (provenance & ecosystem)
 
 v0.9 makes receipts portable and verifiable beyond the host, exposes redacted
@@ -381,7 +429,8 @@ silicon-sched emit-cmd agent-64k --model models/agent-64k.gguf --host 127.0.0.1 
 silicon-sched emit-cmd image-gguf-safe --engine sdcli --model models/sd.gguf
 
 # Run any command under a lease: allowlisted env, device visibility env,
-# process-group supervision, fail-closed telemetry and thermal-slope trip.
+# process-group supervision, fail-closed telemetry and thermal-slope trip
+# (when live telemetry supplies slope samples; single-shot probes report null).
 # Telemetry is opt-in. Use --env-pass KEY to pass one host variable explicitly.
 silicon-sched run agent-64k --telemetry .state/telemetry.jsonl -- \
   llama-server -m models/agent-64k.gguf --host 127.0.0.1 --port 8081
@@ -426,7 +475,7 @@ For CI, dry-runs, and "what-if I buy a second P40" planning, pass
 | `/v1/plan` | GET (`?preset=` or `?workload=<json>`) / POST (workload JSON) | Dry-run placement + `exit_code`; never mutates leases/cooldown |
 | `/v1/policy` | GET | Active policy document + `policy_hash` |
 | `/metrics` | GET | Prometheus text metrics (count-only, redacted) |
-| `/v1/verify-receipt` | POST (receipt JSON, list, or `{"receipts": [...]}`) | Structural hash/chain verification; HMAC only when a bearer token is configured |
+| `/v1/verify-receipt` | POST (receipt JSON, list, `{"receipts": [...]}`, or `{"receipts": [...], "public_key": "<hex>"}`) | Structural hash/chain verification; HMAC only with a bearer token; Ed25519 authenticated when the caller pins `public_key` |
 | `/status`, `/plan` | GET / POST | Legacy v0.2 endpoints (masked, read-only) |
 
 Hardening: 5 s socket timeout, 64 KiB body cap, `Content-Type:
@@ -534,6 +583,7 @@ cooldown mutation.
 | `silicon-sched comfyui submit WORKFLOW.json [--url URL] [--timeout S] [--poll-interval S] [--no-wait] [--json]` | Loopback ComfyUI adapter: `POST /prompt` + poll `/history/<id>` (no upload/auth/websocket) |
 | `silicon-sched lease acquire [WORKLOAD] (--pid PID \| --hold) [--timeout S]` | Acquire a lease for an existing owner PID, or block holding it until SIGINT/SIGTERM |
 | `silicon-sched lease status\|release\|reap` | Lease store inspection/maintenance |
+| `silicon-sched lease migrate [--store PATH] [--json]` | Back up (`<store>.v<from>.bak`, 0600) and atomically upgrade a legacy lease store (v0/v1) to the current schema; idempotent |
 | `silicon-sched verify-receipt <PATH> [--require-signature] [--public-key HEX] [--expected-count N] [--expected-tail-hash SHA256] [--json]` | Verify hash, chain, seq, optional HMAC/Ed25519 signature and truncation anchors (exit 0/2) |
 | `silicon-sched keygen --out PATH [--json]` | Generate a 0600 Ed25519 receipt/anchor signing seed file; prints only the public key |
 | `silicon-sched anchor create --log PATH [--anchors PATH] [--key-file PATH] [--json]` / `anchor verify --log PATH [--public-key HEX] [--require-signature] [--json]` / `anchor list --anchors PATH [--json]` | Append-only transparency anchors of receipt log tails; verify prefix tails, truncation and signatures |
@@ -637,6 +687,10 @@ errors (exit 4). See [`examples/config.toml`](examples/config.toml).
   them itself. When the policy sets them, unreadable/missing files fail closed;
   the binary hash is enforced whenever argv is present (emit/pre-spawn), not at
   argv-less plan time.
+- **Port checks are only in `run --auto-port`.** `emit-cmd` emits the requested
+  `--port` without checking whether another process or lease is using it; use
+  `run --auto-port --port-range ...` for lease-scoped allocation and
+  `--ready-url` to confirm the server came up.
 - **Provenance scope.** Ed25519 is a pure-stdlib RFC 8032 implementation that is
   not constant-time; it is intended for explicit offline/local signing and
   public verification, not as a general crypto library. Ed25519 verification
@@ -715,10 +769,14 @@ topologies).
 MIT — see [`LICENSE`](LICENSE). Citation metadata is in
 [`CITATION.cff`](CITATION.cff). Security policy: [`SECURITY.md`](SECURITY.md).
 Contributions: [`CONTRIBUTING.md`](CONTRIBUTING.md). Release notes:
-[`docs/RELEASE_NOTES_v0.9.0.md`](docs/RELEASE_NOTES_v0.9.0.md) (current),
+[`docs/RELEASE_NOTES_v1.0.0.md`](docs/RELEASE_NOTES_v1.0.0.md) (current),
+[`docs/RELEASE_NOTES_v0.9.0.md`](docs/RELEASE_NOTES_v0.9.0.md),
 [`docs/RELEASE_NOTES_v0.8.0.md`](docs/RELEASE_NOTES_v0.8.0.md),
 [`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md),
 [`docs/RELEASE_NOTES_v0.6.0.md`](docs/RELEASE_NOTES_v0.6.0.md),
 [`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md) and
-[`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md). Roadmap:
+[`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md).
+Compatibility/migration: [`docs/MIGRATION.md`](docs/MIGRATION.md).
+Support matrix: [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md).
+Publishing/provenance: [`docs/PUBLISHING.md`](docs/PUBLISHING.md). Roadmap:
 [`docs/ROADMAP.md`](docs/ROADMAP.md).

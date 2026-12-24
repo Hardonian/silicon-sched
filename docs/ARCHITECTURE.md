@@ -370,6 +370,30 @@ cooldown file.**
   environment with OIDC `pypa/gh-action-pypi-publish`. All actions are pinned
   to full commit SHAs.
 
+### 14. v1.0 production hardening
+
+- **Compatibility contract:** `docs/MIGRATION.md` fixes the 1.x interface and
+  state-format versions; `docs/SUPPORT_MATRIX.md` separates supported/tested
+  Linux single-host behavior from modeled/untested vendor matrices.
+- **Lease migration:** `LeaseManager.migrate()` runs under the exclusive store
+  lock, parses the raw document to distinguish legacy bare lists (v0), v1 and
+  v2, validates every lease/fence via the normal reader, writes a `0600`
+  backup (`<store>.v<from>.bak`) atomically, refuses a conflicting existing
+  backup, and atomically rewrites the current schema. Re-running on v2 is a
+  no-op; corrupt or unsupported-version stores raise `LeaseStoreError`.
+- **API verify-receipt:** wrapper `{"receipts": [...], "public_key": "<hex>"}`
+  routes to `verify_receipts(public_key=...)`; unknown wrapper keys and
+  non-string keys are input errors (400). Without token/key, signatures are
+  stripped as before.
+- **Release gate:** `scripts/verify_release.sh` = `verify_all.sh` +
+  `verify_package.sh` + `audit_examples.sh` + `bench_plan.py`. The release
+  workflow attests `dist/*` with GitHub artifact attestations (pinned v4.2.2).
+- **Tests:** `test_release_v1.py` adds randomized placement/admission
+  invariants, 300-iteration p95 plan latency check (< 50 ms), lease migration
+  (v0/v1/v2, backups, conflicts, corruption), SIGKILL/SIGSTOP/wall-clock-jump
+  chaos checks, API Ed25519 verification/token-gate tests, and packaging checks
+  for docs/scripts/workflow attestation.
+
 ## Exit codes (CLI)
 
 | Code | Meaning |

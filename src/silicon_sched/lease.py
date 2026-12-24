@@ -539,6 +539,92 @@ class LeaseManager:
             self.cooldown_path, {"version": COOLDOWN_VERSION, "markers": markers}
         )
 
+    # ------------------------------------------------------------- migration
+
+    def migrate(self) -> dict[str, Any]:
+        """Upgrade a legacy store document (bare list / v1) to the current schema.
+
+        Writes a `0600` backup next to the store (`<name>.v<from>.bak`) before
+        rewriting atomically under the store lock. Idempotent: a current store
+        returns ``migrated=False`` without writing anything.
+        """
+        with self._locked():
+            if not self.store_path.exists():
+                return {
+                    "ok": True,
+                    "migrated": False,
+                    "from_version": STORE_VERSION,
+                    "to_version": STORE_VERSION,
+                    "leases": 0,
+                    "backup": None,
+                }
+            try:
+                raw_text = self.store_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise LeaseStoreError(f"cannot read lease store {self.store_path}: {exc}") from exc
+            if not raw_text.strip():
+                return {
+                    "ok": True,
+                    "migrated": False,
+                    "from_version": STORE_VERSION,
+                    "to_version": STORE_VERSION,
+                    "leases": 0,
+                    "backup": None,
+                }
+            try:
+                data = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise LeaseStoreError(f"corrupt lease store {self.store_path}: {exc}") from exc
+            if isinstance(data, list):
+                from_version = 0
+            elif isinstance(data, dict):
+                raw_version = data.get("version", 1)
+                if raw_version not in (1, STORE_VERSION):
+                    raise LeaseStoreError(
+                        f"corrupt lease store {self.store_path}: "
+                        f"unsupported version {raw_version!r}"
+                    )
+                from_version = int(raw_version)
+            else:
+                raise LeaseStoreError(
+                    f"corrupt lease store {self.store_path}: "
+                    "expected an object with a 'leases' list"
+                )
+            leases, fences = self._read_store_doc_unlocked()
+            if from_version == STORE_VERSION:
+                return {
+                    "ok": True,
+                    "migrated": False,
+                    "from_version": STORE_VERSION,
+                    "to_version": STORE_VERSION,
+                    "leases": len(leases),
+                    "backup": None,
+                }
+            backup_path = self.store_path.with_name(f"{self.store_path.name}.v{from_version}.bak")
+            if backup_path.exists():
+                try:
+                    existing_backup = json.loads(backup_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise LeaseStoreError(
+                        f"refusing to migrate: existing backup {backup_path.name} is unreadable"
+                    ) from exc
+                if existing_backup != data:
+                    raise LeaseStoreError(
+                        f"refusing to migrate: backup {backup_path.name} already exists "
+                        "with different content"
+                    )
+            else:
+                self._atomic_write_json(backup_path, data)
+            self._write_store_unlocked(leases, fences)
+            return {
+                "ok": True,
+                "migrated": True,
+                "from_version": from_version,
+                "to_version": STORE_VERSION,
+                "leases": len(leases),
+                "backup": backup_path.name,
+            }
+
     # ------------------------------------------------------------- read-only
 
     def status(self) -> dict[str, Any]:

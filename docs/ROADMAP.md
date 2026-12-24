@@ -7,18 +7,20 @@ memory physics, engine-native supervision, and a verifiable audit trail.
 **Not:** a cluster scheduler, a model server, a multi-tenant cloud platform, or
 a security boundary against root.
 
-Current state: v0.9.0 (single-host placement planner + lease-managed supervised
-launcher with cgroup v2 containment, stale-scope fencing, GGUF-derived VRAM
-budgets, calibration state, engine capability probing, durable admission queue,
-lease-scoped port allocation, loopback readiness checks, policy v2 hash
-allowlists, single-GPU vLLM / ComfyUI adapters, pure-stdlib Ed25519 receipt
-signing, append-only transparency anchors, Prometheus/OTLP metrics, a read-only
-stdio MCP server and manual trusted-publishing/attestation workflow; stdlib
-runtime, NVIDIA capability matrix, hardened loopback API, signed audit log).
+Current state: v1.0.0 (production single-host control plane: placement planner
++ lease-managed supervised launcher with cgroup v2 containment, stale-scope
+fencing, GGUF-derived VRAM budgets, calibration state, engine capability
+probing, durable admission queue, lease-scoped port allocation, loopback
+readiness checks, policy v2 hash allowlists, single-GPU vLLM / ComfyUI
+adapters, pure-stdlib Ed25519 receipt signing, append-only transparency
+anchors, Prometheus/OTLP metrics, a read-only stdio MCP server, explicit
+store migration, a documented compatibility/support contract, randomized
+invariant + chaos tests, a release gate with examples audit and p95 placement
+latency budget, and release build-provenance attestations; stdlib runtime,
+NVIDIA capability matrix, hardened loopback API, signed audit log).
 
-Status: **v0.9.0 shipped** (provenance & ecosystem). Next cut: v1.0.0
-(production single-host: operational hardening, docs/examples audit, final
-compatibility + release gates).
+Status: **v1.0.0 shipped** (production single-host). v2.0 fabric remains
+exploratory with a default answer of "no"; see the kill criteria below.
 
 ## Strategy
 

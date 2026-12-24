@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented here.
 
+## [1.0.0] - 2026-12-23
+
+### Added
+
+- **`lease migrate [--json]`**: backs up legacy stores (`0600`,
+  `<store>.v<from>.bak`; bare lists = v0) and atomically upgrades to store v2;
+  idempotent, refuses conflicting backups/corrupt stores.
+- **API Ed25519 verification**: `POST /v1/verify-receipt` accepts
+  `{"receipts": [...], "public_key": "<hex>"}`; wrapper unknown fields/non-string
+  keys return 400; HMAC bearer-token path unchanged.
+- **Release provenance**: tag release workflow attests `dist/*` with
+  `actions/attest-build-provenance` (pinned) in addition to SHA256SUMS.
+- **Release gate/audits**: `scripts/verify_release.sh`,
+  `scripts/audit_examples.sh`, `scripts/bench_plan.py` (p95 budget < 50 ms).
+- **Docs**: `docs/MIGRATION.md` (compatibility contract, store migration,
+  rollback, upgrade checklist), `docs/SUPPORT_MATRIX.md` (tested vs modeled
+  platforms/GPUs/engines/containment).
+- **Tests**: randomized placement/admission invariants, p95 latency check,
+  lease migration/backups/conflicts, SIGKILL/SIGSTOP/wall-clock chaos,
+  API Ed25519/token-gate, packaging/attestation checks.
+
+### Changed
+
+- Metrics snapshots are strictly count-only (queue `head` id removed; use
+  `queue status`).
+- `run --json` adds `process_tree_alive`; `GET /v1/leases` and `/status` drop
+  `store`/`cooldown_file` paths (red-team live-probe finding).
+- `scripts/audit_examples.sh` corrected stale `llm-64k` preset references to
+  the bundled workload file.
+
 ## [0.9.0] - 2026-12-23
 
 ### Added
