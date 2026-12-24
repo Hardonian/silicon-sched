@@ -7,18 +7,18 @@ memory physics, engine-native supervision, and a verifiable audit trail.
 **Not:** a cluster scheduler, a model server, a multi-tenant cloud platform, or
 a security boundary against root.
 
-Current state: v0.8.0 (single-host placement planner + lease-managed supervised
+Current state: v0.9.0 (single-host placement planner + lease-managed supervised
 launcher with cgroup v2 containment, stale-scope fencing, GGUF-derived VRAM
 budgets, calibration state, engine capability probing, durable admission queue,
 lease-scoped port allocation, loopback readiness checks, policy v2 hash
-allowlists and single-GPU vLLM / ComfyUI adapters; stdlib runtime, NVIDIA
-capability matrix, hardened loopback API, signed audit log). Known gaps are the
-spine of this roadmap: off-host signatures, observability, agent-native
-ecosystem.
+allowlists, single-GPU vLLM / ComfyUI adapters, pure-stdlib Ed25519 receipt
+signing, append-only transparency anchors, Prometheus/OTLP metrics, a read-only
+stdio MCP server and manual trusted-publishing/attestation workflow; stdlib
+runtime, NVIDIA capability matrix, hardened loopback API, signed audit log).
 
-Status: **v0.8.0 shipped** (queue, policy v2, serving adapters). Next cut:
-v0.9.0 (Ed25519 off-host signing + transparency anchors, Prometheus/OTel
-export, stdio MCP server, PyPI trusted publishing/SLSA, systemd user units).
+Status: **v0.9.0 shipped** (provenance & ecosystem). Next cut: v1.0.0
+(production single-host: operational hardening, docs/examples audit, final
+compatibility + release gates).
 
 ## Strategy
 

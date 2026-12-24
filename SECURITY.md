@@ -73,6 +73,22 @@ What v0.5.x actually enforces (each covered by tests):
 - **Policy v2 hashes.** `allowed_model_sha256` / `allowed_binary_sha256` hash
   local files (SHA-256, streaming) before evaluation; unreadable/missing files
   fail closed when configured. Same userspace TOCTOU as path checks.
+- **Ed25519 receipts, keys and anchors.** `keygen` writes a `0600` seed file and
+  prints only the public key; `load_seed_file` rejects group/world-readable
+  keys. Receipt/anchor signatures use pure-stdlib RFC 8032 Ed25519; verification
+  reports authenticated only when the embedded public key matches a pinned
+  `--public-key`/`SILICON_SCHED_RECEIPT_PUBLIC_KEY` (embedded keys are never
+  trusted alone). Receipt key env vars (`SILICON_SCHED_RECEIPT_KEY`,
+  `SILICON_SCHED_RECEIPT_ED25519_KEY_FILE`,
+  `SILICON_SCHED_RECEIPT_PUBLIC_KEY`) are always stripped from child
+  environments. Anchors (`anchors.py`) are `0600` append-only JSONL records
+  `{seq, receipt_count, tail_hash}` under flock; `create` refuses broken/
+  truncated logs and `verify` rejects logs shorter than the newest anchor.
+- **Metrics and MCP.** `/metrics`, `metrics` and `export-metrics` expose only
+  counts, versions, policy hash and containment backend (no workload ids,
+  paths, hostnames or GPU identifiers); OTLP export requires loopback unless
+  `--allow-non-loopback`. The stdio MCP server is read-only (no execution, no
+  lease mutation, no file path arguments); stdout carries protocol JSON only.
 - **Secret scrubbing.** `--api-key`, `--hf-token`, `--token`, `--password`,
   `Authorization:` headers, `Bearer`/`Basic` tokens, URL `user:pass@`
   credentials, `-p`/`--prompt` values and known secret shapes are redacted from
@@ -126,6 +142,14 @@ Explicit non-goals / out of scope:
   moved into the scope) is not contained by that scope. `systemd` mode requires
   a reachable `systemd --user` manager; without it `auto` degrades to
   `cgroupfs` or `none` and warns.
+- **Provenance is not a transparency service.** Ed25519 is a pure-stdlib,
+  non-constant-time implementation intended for explicit signing and public
+  verification, not a general crypto library; if the seed is on a compromised
+  host, signatures made there are untrustworthy. Anchors only detect truncation/
+  rewrites when a copy is kept off-host or externally timestamped. The MCP
+  stdio server relies on local process trust (no auth layer) and is read-only;
+  metrics are counts only. `publish.yml` is manual (`publish=false` default)
+  and requires PyPI trusted-publisher + `pypi` environment setup.
 - **Admission/port coordination is userspace.** The SQLite queue, port store
   and readiness probe coordinate cooperating jobs on one host; they do not
   prevent a non-participating process from binding a port or starting GPU work.

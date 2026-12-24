@@ -9,6 +9,7 @@ Endpoints:
 * ``GET /v1/plan``       -> dry-run placement from ``?preset=`` or ``?workload=`` JSON
 * ``POST /plan`` / ``POST /v1/plan`` -> dry-run placement from workload JSON body
 * ``GET /v1/policy``     -> policy hash + document
+* ``GET /metrics``       -> Prometheus text metrics (counts only, redacted)
 * ``POST /v1/verify-receipt`` -> structural/hash-chain verification (HMAC only with bearer token)
 
 Hardening: 5 s socket timeout, bounded request body (default 64 KiB), required
@@ -24,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import hmac
 import json
+import os
 import sys
 import threading
 import time
@@ -37,6 +39,7 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .canonical import sanitize_string, stable_alias
 from .lease import LeaseError, LeaseManager
+from .metrics import METRICS_CONTENT_TYPE, MetricsError, collect_metrics, render_prometheus
 from .models import PlacementReceipt, Topology, Workload
 from .policy import Policy, evaluate_policy
 from .profiles import get_preset
@@ -135,6 +138,9 @@ class ApiContext:
     api_token: str | None = None
     max_concurrent: int = MAX_CONCURRENT_REQUESTS
     allowed_hosts: frozenset[str] = HOST_HEADER_ALLOWLIST
+    queue_db_path: str | None = None
+    port_store_path: str | None = None
+    containment_backend: str | None = None
     _cache: _TopologyCache = field(init=False)
     _semaphore: threading.BoundedSemaphore = field(init=False)
 
@@ -179,6 +185,19 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _respond_text(self, status: int, body_text: str, content_type: str) -> None:
+        body = body_text.encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -403,6 +422,22 @@ class _Handler(BaseHTTPRequestHandler):
                     },
                 )
             return
+        if path == "/metrics":
+            try:
+                snapshot = collect_metrics(
+                    store_path=os.fspath(self.ctx.manager.store_path),
+                    queue_db_path=self.ctx.queue_db_path,
+                    port_store_path=self.ctx.port_store_path,
+                    policy_hash=(
+                        self.ctx.policy.policy_hash() if self.ctx.policy is not None else None
+                    ),
+                    containment_backend=self.ctx.containment_backend,
+                )
+            except (LeaseError, MetricsError):
+                self._error(500, EXIT_STORE_ERROR, "metrics unavailable")
+                return
+            self._respond_text(200, render_prometheus(snapshot), METRICS_CONTENT_TYPE)
+            return
         if path == "/v1/plan":
             try:
                 workload = self._workload_from_query(parse_qs(parsed.query))
@@ -595,6 +630,9 @@ def make_server(
     api_token: str | None = None,
     max_body_bytes: int = MAX_BODY_BYTES,
     max_concurrent: int = MAX_CONCURRENT_REQUESTS,
+    queue_db_path: str | None = None,
+    port_store_path: str | None = None,
+    containment_backend: str | None = None,
 ) -> ThreadingHTTPServer:
     """Create a hardened loopback-only HTTP server."""
     if host not in LOOPBACK_HOSTS and not allow_non_loopback:
@@ -616,6 +654,9 @@ def make_server(
         api_token=api_token,
         max_concurrent=max_concurrent,
         allowed_hosts=frozenset(allowed_hosts),
+        queue_db_path=queue_db_path,
+        port_store_path=port_store_path,
+        containment_backend=containment_backend,
     )
     handler_cls: type[BaseHTTPRequestHandler] = type(
         "SiliconSchedHandler", (_Handler,), {"ctx": ctx}

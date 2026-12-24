@@ -1,10 +1,13 @@
 """Tamper-evident signed audit receipts.
 
-Canonical, hash-chained, optionally HMAC-signed JSON audit records. They are
-*not* proof of execution: they are self-attested by the host that ran the job.
-Same-host HMAC with a shared environment key proves integrity against an
-attacker who lacks the key; it is not proof against root or a compromised host,
-and there is no asymmetric (Ed25519) off-host signing yet.
+Canonical, hash-chained, optionally HMAC- or Ed25519-signed JSON audit
+records. They are *not* proof of execution: they are self-attested by the host
+that ran the job. Same-host HMAC proves integrity against an attacker who
+lacks the shared key; Ed25519 with a key kept off-host (seed file supplied at
+signing/anchor time) lets a holder of the pinned public key verify receipts
+without trusting the host's software state. Neither scheme protects against a
+compromised host while the signing key is present on it, and neither replaces
+a transparency log (see ``anchors.py``).
 
 Receipts never contain raw GPU UUIDs, PCI BDFs, home paths, credentials or
 prompt text: devices are recorded as stable synthetic ``dev-<8hex>`` aliases,
@@ -27,6 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import ed25519
 from .canonical import (
     canonical_json,
     sanitize_argv,
@@ -42,7 +46,10 @@ from .policy import PolicyDecision
 SCHEMA_VERSION = "1.1"
 SUPPORTED_SCHEMA_VERSIONS = ("1.0", "1.1")
 RECEIPT_KEY_ENV = "SILICON_SCHED_RECEIPT_KEY"
+ED25519_KEY_ENV = "SILICON_SCHED_RECEIPT_ED25519_KEY_FILE"
+PUBLIC_KEY_ENV = "SILICON_SCHED_RECEIPT_PUBLIC_KEY"
 SIGNATURE_ALG = "hmac-sha256"
+SIGNATURE_ALG_ED25519 = "ed25519"
 NO_POLICY_HASH = sha256_hex(canonical_json({"policy": "none"}))
 ENGINES = ("llama", "sdcli", "vllm")
 REQUIRED_FIELDS = (
@@ -102,6 +109,11 @@ def _utc_now() -> str:
 def key_fingerprint(key: str) -> str:
     """Short, non-reversible key identifier (never the key itself)."""
     return sha256_hex("silicon-sched-key-id:" + key)[:16]
+
+
+def ed25519_key_id(public_key_hex: str) -> str:
+    """Short identifier for an Ed25519 public key (fingerprint, never the seed)."""
+    return sha256_hex("silicon-sched-ed25519-key-id:" + public_key_hex.lower())[:16]
 
 
 def masked_topology_record(topology: Topology) -> dict[str, Any]:
@@ -228,7 +240,61 @@ def signing_key_from_env(env_var: str = RECEIPT_KEY_ENV) -> str | None:
     return value if value else None
 
 
-def sign_receipt(receipt: Mapping[str, Any], key: str) -> dict[str, Any]:
+def ed25519_seed_from_env(env_var: str = ED25519_KEY_ENV) -> bytes | None:
+    """Load an Ed25519 seed from the file named by ``env_var`` (fail closed)."""
+    value = os.environ.get(env_var)
+    if not value:
+        return None
+    try:
+        return ed25519.load_seed_file(value)
+    except ed25519.Ed25519Error as exc:
+        raise ReceiptError(f"invalid Ed25519 signing key: {exc}") from exc
+
+
+def public_key_from_env(env_var: str = PUBLIC_KEY_ENV) -> str | None:
+    value = os.environ.get(env_var)
+    return value.strip().lower() if value else None
+
+
+def sign_receipt(
+    receipt: Mapping[str, Any],
+    key: str | None = None,
+    *,
+    ed25519_seed: bytes | str | None = None,
+) -> dict[str, Any]:
+    """Sign a receipt with Ed25519 (``ed25519_seed``) or HMAC-SHA256 (``key``).
+
+    Ed25519 signs the canonical JSON of the receipt without its ``signature``
+    field. The signature embeds the public key so a verifier can detect key
+    substitution; only verification with a pinned public key counts as
+    authenticated.
+    """
+    if ed25519_seed is not None:
+        try:
+            seed = (
+                ed25519.seed_from_hex(ed25519_seed)
+                if isinstance(ed25519_seed, str)
+                else ed25519_seed
+            )
+            public_hex = ed25519.public_key_hex(seed)
+        except ed25519.Ed25519Error as exc:
+            raise ReceiptError(f"invalid Ed25519 seed: {exc}") from exc
+        signed = dict(receipt)
+        key_id = ed25519_key_id(public_hex)
+        signed["key_id"] = key_id
+        signed.pop("signature", None)
+        signed["receipt_hash"] = compute_receipt_hash(signed)
+        message = canonical_json(signed).encode("utf-8")
+        signature_hex = ed25519.sign(seed, message).hex()
+        signed["signature"] = {
+            "alg": SIGNATURE_ALG_ED25519,
+            "value": signature_hex,
+            "key_id": key_id,
+            "public_key": public_hex,
+        }
+        return signed
+    if key is None:
+        raise ReceiptError("sign_receipt requires key or ed25519_seed")
     signed = dict(receipt)
     key_id = key_fingerprint(key)
     signed["key_id"] = key_id
@@ -403,10 +469,17 @@ def _validate_existing_log(existing: Sequence[Mapping[str, Any]]) -> str | None:
 class ReceiptLog:
     """Append-only JSONL receipt log (O_APPEND under flock, hash chained, 0600)."""
 
-    def __init__(self, path: str | Path, *, key_env: str = RECEIPT_KEY_ENV) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        key_env: str = RECEIPT_KEY_ENV,
+        ed25519_key_env: str = ED25519_KEY_ENV,
+    ) -> None:
         self.path = Path(path)
         self.lock_path = self.path.with_name(f"{self.path.name}.lock")
         self.key_env = key_env
+        self.ed25519_key_env = ed25519_key_env
 
     def read_receipts(self) -> list[dict[str, Any]]:
         return _parse_log_file(self.path)
@@ -416,6 +489,7 @@ class ReceiptLog:
         receipt: Mapping[str, Any],
         *,
         signing_key: str | None = None,
+        ed25519_seed: bytes | None = None,
     ) -> dict[str, Any]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
@@ -437,11 +511,19 @@ class ReceiptLog:
             data.setdefault("fencing_epoch", None)
             data.pop("signature", None)
             data["receipt_hash"] = compute_receipt_hash(data)
-            signing_key_effective = (
-                signing_key if signing_key is not None else signing_key_from_env(self.key_env)
+            signing_seed_effective = (
+                ed25519_seed
+                if ed25519_seed is not None
+                else ed25519_seed_from_env(self.ed25519_key_env)
             )
-            if signing_key_effective is not None:
-                data = sign_receipt(data, signing_key_effective)
+            if signing_seed_effective is not None:
+                data = sign_receipt(data, ed25519_seed=signing_seed_effective)
+            else:
+                signing_key_effective = (
+                    signing_key if signing_key is not None else signing_key_from_env(self.key_env)
+                )
+                if signing_key_effective is not None:
+                    data = sign_receipt(data, signing_key_effective)
             missing = [field for field in REQUIRED_FIELDS_V11 if field not in data]
             if missing:
                 raise ReceiptError(f"receipt missing required field(s): {', '.join(missing)}")
@@ -494,18 +576,31 @@ def verify_receipts(
     receipts: Sequence[Mapping[str, Any]],
     *,
     key: str | None = None,
+    public_key: str | None = None,
     require_first_prev_none: bool = True,
     require_signature: bool = False,
     expected_count: int | None = None,
     expected_tail_hash: str | None = None,
 ) -> VerifyResult:
-    """Verify hashes, chain continuity, seq, signatures and optional anchors."""
+    """Verify hashes, chain continuity, seq, signatures and optional anchors.
+
+    HMAC signatures verify with ``key``; Ed25519 signatures verify only with a
+    pinned ``public_key`` (the key embedded in the receipt is checked against
+    it, but never trusted on its own).
+    """
     errors: list[str] = []
     checked = 0
     signatures_verified = 0
     first_hash: str | None = None
     last_hash: str | None = None
     expected_prev: str | None = None
+    pinned_public: str | None = None
+    if public_key is not None:
+        candidate = public_key.strip().lower()
+        if len(candidate) == 64 and all(ch in "0123456789abcdef" for ch in candidate):
+            pinned_public = candidate
+        else:
+            errors.append("pinned public key is malformed (expected 64 hex characters)")
     for index, item in enumerate(receipts):
         checked += 1
         if not isinstance(item, Mapping):
@@ -546,22 +641,57 @@ def verify_receipts(
         expected_prev = computed
         signature = item.get("signature")
         if signature is not None:
-            if (
-                not isinstance(signature, Mapping)
-                or signature.get("alg") != SIGNATURE_ALG
-                or not isinstance(signature.get("value"), str)
-            ):
+            if not isinstance(signature, Mapping):
                 errors.append(f"receipt {index}: malformed signature field")
-            elif key is None:
-                errors.append(
-                    f"receipt {index}: signature present but no verification key available"
-                )
-            else:
-                expected_sig = compute_signature(dict(item), key)
-                if not hmac.compare_digest(str(signature.get("value")), expected_sig):
-                    errors.append(f"receipt {index}: HMAC signature mismatch")
+            elif signature.get("alg") == SIGNATURE_ALG:
+                if not isinstance(signature.get("value"), str):
+                    errors.append(f"receipt {index}: malformed signature field")
+                elif key is None:
+                    errors.append(
+                        f"receipt {index}: signature present but no verification key available"
+                    )
                 else:
-                    signatures_verified += 1
+                    expected_sig = compute_signature(dict(item), key)
+                    if not hmac.compare_digest(str(signature.get("value")), expected_sig):
+                        errors.append(f"receipt {index}: HMAC signature mismatch")
+                    else:
+                        signatures_verified += 1
+            elif signature.get("alg") == SIGNATURE_ALG_ED25519:
+                sig_value = signature.get("value")
+                embedded_public = signature.get("public_key")
+                if not isinstance(sig_value, str) or not isinstance(embedded_public, str):
+                    errors.append(f"receipt {index}: malformed Ed25519 signature field")
+                elif pinned_public is None:
+                    errors.append(
+                        f"receipt {index}: Ed25519 signature present but no pinned public key "
+                        "available (--public-key / SILICON_SCHED_RECEIPT_PUBLIC_KEY)"
+                    )
+                elif not hmac.compare_digest(embedded_public.strip().lower(), pinned_public):
+                    errors.append(
+                        f"receipt {index}: Ed25519 public key mismatch "
+                        "(receipt signed by a different key)"
+                    )
+                else:
+                    body = {
+                        key_name: value
+                        for key_name, value in item.items()
+                        if key_name != "signature"
+                    }
+                    message = canonical_json(body).encode("utf-8")
+                    try:
+                        signature_ok = ed25519.verify(
+                            bytes.fromhex(pinned_public),
+                            message,
+                            bytes.fromhex(sig_value),
+                        )
+                    except ValueError:
+                        signature_ok = False
+                    if signature_ok:
+                        signatures_verified += 1
+                    else:
+                        errors.append(f"receipt {index}: Ed25519 signature mismatch")
+            else:
+                errors.append(f"receipt {index}: malformed signature field")
         elif require_signature:
             errors.append(f"receipt {index}: unsigned receipt (require-signature is set)")
         if first_hash is None and isinstance(stored, str):
@@ -599,6 +729,8 @@ def verify_receipt_file(
     *,
     key: str | None = None,
     key_env: str = RECEIPT_KEY_ENV,
+    public_key: str | None = None,
+    public_key_env: str = PUBLIC_KEY_ENV,
     require_signature: bool = False,
     expected_count: int | None = None,
     expected_tail_hash: str | None = None,
@@ -607,9 +739,11 @@ def verify_receipt_file(
     receipt_path = Path(path)
     raw_text = receipt_path.read_text(encoding="utf-8")
     effective_key = key if key is not None else signing_key_from_env(key_env)
+    effective_public = public_key if public_key is not None else public_key_from_env(public_key_env)
     stripped = raw_text.strip()
     verify_kwargs: dict[str, Any] = {
         "key": effective_key,
+        "public_key": effective_public,
         "require_signature": require_signature,
         "expected_count": expected_count,
         "expected_tail_hash": expected_tail_hash,

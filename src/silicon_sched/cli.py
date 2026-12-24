@@ -26,6 +26,13 @@ from types import FrameType
 from typing import Any, NoReturn
 
 from . import __version__
+from .anchors import (
+    AnchorError,
+    create_anchor,
+    default_anchors_path,
+    list_anchors,
+    verify_anchors,
+)
 from .api import LOOPBACK_HOSTS, make_server
 from .calibration import (
     DEFAULT_CALIBRATION_PATH,
@@ -46,6 +53,7 @@ from .comfyui import (
 from .config import Config, ConfigError, apply_config, load_config
 from .containment import BACKENDS, detect_capabilities
 from .demo import format_demo, run_demo
+from .ed25519 import Ed25519Error, generate_seed, load_seed_file, public_key_hex, write_seed_file
 from .engine_probe import EngineProbeError, doctor_engines, probe_engine
 from .explain import build_explanation, format_explanation
 from .gguf import budget_model, parse_gguf, workload_from_gguf
@@ -55,6 +63,14 @@ from .lease import (
     LeaseError,
     LeaseManager,
     LeaseStoreError,
+)
+from .mcp import McpServer, McpServerConfig, McpToolError, serve_stdio
+from .metrics import (
+    MetricsError,
+    build_otlp_metrics,
+    collect_metrics,
+    export_otlp,
+    render_prometheus,
 )
 from .mini_yaml import MiniYamlError
 from .models import KV_CACHE_TYPES, AdmissionDenied, PlacementReceipt, Topology, Workload
@@ -67,6 +83,7 @@ from .receipts import (
     ReceiptError,
     ReceiptLog,
     build_receipt,
+    ed25519_key_id,
     lease_state_hash,
     verify_receipt_file,
     write_receipt_file,
@@ -1269,6 +1286,155 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
     return EXIT_OK if bool(report["ok"]) else EXIT_ERROR
 
 
+def _metric_paths(args: argparse.Namespace, config: Config | None) -> tuple[Path, Path, Path]:
+    store = Path(_resolve_store(args, config))
+    queue_db = Path(args.queue_db) if args.queue_db else store.with_name("queue.db")
+    port_store = Path(args.port_store) if args.port_store else store.with_name("ports.json")
+    return store, queue_db, port_store
+
+
+def _cmd_keygen(args: argparse.Namespace) -> int:
+    out = Path(args.out)
+    seed = generate_seed()
+    write_seed_file(out, seed)
+    public_hex = public_key_hex(seed)
+    key_id = ed25519_key_id(public_hex)
+    payload = {
+        "ok": True,
+        "algorithm": "ed25519",
+        "key_file": args.out,
+        "public_key": public_hex,
+        "key_id": key_id,
+    }
+    if args.json:
+        print(_json_dump(payload))
+    else:
+        print(f"key_file: {args.out} (0600)")
+        print(f"public_key: {public_hex}")
+        print(f"key_id: {key_id}")
+        print("keep the key file off-host; share only the public key for verification")
+    return EXIT_OK
+
+
+def _cmd_anchor(args: argparse.Namespace) -> int:
+    action = args.anchor_action
+    if action == "create":
+        anchors_path = Path(args.anchors) if args.anchors else default_anchors_path(args.log)
+        try:
+            seed = load_seed_file(args.key_file) if args.key_file else None
+        except Ed25519Error as exc:
+            raise CliError(str(exc)) from exc
+        anchor = create_anchor(args.log, anchors_path, seed=seed)
+        if args.json:
+            print(_json_dump({"ok": True, "anchors": os.fspath(anchors_path), "anchor": anchor}))
+        else:
+            signed = "yes" if "signature" in anchor else "no (unsigned)"
+            print(f"anchor seq: {anchor['seq']}")
+            print(f"receipts: {anchor['receipt_count']}")
+            print(f"tail_hash: {anchor['tail_hash']}")
+            print(f"signed: {signed}")
+            if "signature" in anchor:
+                print(f"public_key: {anchor['signature']['public_key']}")
+        return EXIT_OK
+    if action == "verify":
+        result = verify_anchors(
+            args.log,
+            args.anchors,
+            public_key=args.public_key,
+            require_signature=bool(args.require_signature),
+        )
+        if args.json:
+            print(_json_dump(result))
+        else:
+            verdict = "VALID" if result["ok"] else "INVALID"
+            auth = "authenticated" if result["authenticated"] else "unauthenticated"
+            print(f"anchor verify: {verdict} ({auth})")
+            print(f"anchors checked: {result['anchors_checked']}")
+            print(f"signatures verified: {result['signatures_verified']}")
+            print(f"receipts checked: {result['receipts_checked']}")
+            print(f"anchored receipts: {result['anchored_count']}")
+            print(f"unanchored receipts: {result['unanchored_receipts']}")
+            for error in result["errors"]:
+                print(f"  - {error}")
+        return EXIT_OK if result["ok"] else EXIT_DENIED
+    if action == "list":
+        anchors = list_anchors(args.anchors)
+        if args.json:
+            print(_json_dump({"ok": True, "count": len(anchors), "anchors": anchors}))
+        else:
+            for anchor in anchors:
+                signed = "signed" if "signature" in anchor else "unsigned"
+                print(
+                    f"seq={anchor.get('seq')} receipts={anchor.get('receipt_count')} "
+                    f"tail={anchor.get('tail_hash')} {signed}"
+                )
+        return EXIT_OK
+    raise CliError(f"unknown anchor action: {action!r}")
+
+
+def _cmd_metrics(args: argparse.Namespace) -> int:
+    config = _optional_config(args)
+    store, queue_db, port_store = _metric_paths(args, config)
+    policy = _load_policy(getattr(args, "policy", None))
+    snapshot = collect_metrics(
+        store_path=os.fspath(store),
+        queue_db_path=os.fspath(queue_db),
+        port_store_path=os.fspath(port_store),
+        policy_hash=policy.policy_hash() if policy is not None else None,
+        include_containment=bool(getattr(args, "containment", False)),
+    )
+    output_format = getattr(args, "format", "prometheus")
+    if output_format == "prometheus":
+        sys.stdout.write(render_prometheus(snapshot))
+        sys.stdout.flush()
+    elif output_format == "json":
+        print(_json_dump(snapshot))
+    elif output_format == "otlp":
+        print(_json_dump(build_otlp_metrics(snapshot)))
+    else:  # pragma: no cover - argparse choices guard
+        raise CliError(f"unknown metrics format: {output_format!r}")
+    return EXIT_OK
+
+
+def _cmd_export_metrics(args: argparse.Namespace) -> int:
+    config = _optional_config(args)
+    store, queue_db, port_store = _metric_paths(args, config)
+    policy = _load_policy(getattr(args, "policy", None))
+    snapshot = collect_metrics(
+        store_path=os.fspath(store),
+        queue_db_path=os.fspath(queue_db),
+        port_store_path=os.fspath(port_store),
+        policy_hash=policy.policy_hash() if policy is not None else None,
+        include_containment=bool(getattr(args, "containment", False)),
+    )
+    status = export_otlp(
+        snapshot,
+        args.endpoint,
+        timeout_s=float(args.timeout),
+        allow_non_loopback=bool(args.allow_non_loopback),
+    )
+    if args.json:
+        print(_json_dump({"ok": True, "status": status}))
+    else:
+        print(f"export-metrics: HTTP {status}")
+    return EXIT_OK
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    config = _optional_config(args)
+    store = Path(_resolve_store(args, config))
+    queue_db = Path(args.queue_db) if args.queue_db else store.with_name("queue.db")
+    server = McpServer(
+        McpServerConfig(
+            store_path=os.fspath(store),
+            queue_db_path=os.fspath(queue_db),
+            policy_path=getattr(args, "policy", None),
+            horizon_min=_horizon_min(config),
+        )
+    )
+    return serve_stdio(server)
+
+
 def _cmd_verify_receipt(args: argparse.Namespace) -> int:
     path = Path(args.path)
     if not path.exists():
@@ -1278,6 +1444,7 @@ def _cmd_verify_receipt(args: argparse.Namespace) -> int:
     try:
         result = verify_receipt_file(
             path,
+            public_key=getattr(args, "public_key", None),
             require_signature=bool(args.require_signature),
             expected_count=args.expected_count,
             expected_tail_hash=args.expected_tail_hash,
@@ -1343,6 +1510,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         policy=policy,
         topology_provider=topology_provider,
         api_token=os.environ.get(API_TOKEN_ENV) or None,
+        queue_db_path=os.fspath(Path(manager.store_path).with_name("queue.db")),
+        port_store_path=os.fspath(Path(manager.store_path).with_name("ports.json")),
+        containment_backend=detect_capabilities().effective,
     )
     raw_host = server.server_address[0]
     bind_host = (
@@ -1717,6 +1887,78 @@ def build_parser() -> argparse.ArgumentParser:
     )
     comfy_submit.add_argument("--json", action="store_true")
 
+    keygen = sub.add_parser(
+        "keygen", help="generate a 0600 Ed25519 receipt-signing seed file and print its public key"
+    )
+    keygen.add_argument(
+        "--out", metavar="PATH", required=True, help="new key file path (must not exist)"
+    )
+    keygen.add_argument("--json", action="store_true")
+
+    anchor = sub.add_parser("anchor", help="create/verify/list append-only transparency anchors")
+    anchor_sub = anchor.add_subparsers(dest="anchor_action", required=True)
+    anchor_create = anchor_sub.add_parser(
+        "create", help="append an anchor of the receipt log's current tail"
+    )
+    anchor_create.add_argument("--log", metavar="PATH", required=True)
+    anchor_create.add_argument("--anchors", metavar="PATH", default=None)
+    anchor_create.add_argument(
+        "--key-file",
+        metavar="PATH",
+        default=None,
+        help="Ed25519 seed file (0600) to sign the anchor",
+    )
+    anchor_create.add_argument("--json", action="store_true")
+    anchor_verify = anchor_sub.add_parser(
+        "verify", help="verify anchors against the log (prefix tails, truncation, signatures)"
+    )
+    anchor_verify.add_argument("--log", metavar="PATH", required=True)
+    anchor_verify.add_argument("--anchors", metavar="PATH", default=None)
+    anchor_verify.add_argument(
+        "--public-key", metavar="HEX", default=None, help="pinned Ed25519 public key (64 hex)"
+    )
+    anchor_verify.add_argument("--require-signature", action="store_true")
+    anchor_verify.add_argument("--json", action="store_true")
+    anchor_list = anchor_sub.add_parser("list", help="list anchors in an anchors file")
+    anchor_list.add_argument("--anchors", metavar="PATH", required=True)
+    anchor_list.add_argument("--json", action="store_true")
+
+    metrics = sub.add_parser(
+        "metrics", help="print count-only metrics (Prometheus text, JSON snapshot or OTLP JSON)"
+    )
+    _add_store_args(metrics)
+    metrics.add_argument("--queue-db", metavar="PATH", default=None)
+    metrics.add_argument("--port-store", metavar="PATH", default=None)
+    metrics.add_argument("--policy", metavar="FILE", default=None)
+    metrics.add_argument(
+        "--containment", action="store_true", help="probe and include containment backend"
+    )
+    metrics.add_argument("--format", choices=["prometheus", "json", "otlp"], default="prometheus")
+
+    export_metrics = sub.add_parser(
+        "export-metrics", help="push OTLP/HTTP JSON metrics to a collector endpoint"
+    )
+    _add_store_args(export_metrics)
+    export_metrics.add_argument("--endpoint", metavar="URL", required=True)
+    export_metrics.add_argument("--timeout", type=float, default=10.0, metavar="S")
+    export_metrics.add_argument(
+        "--allow-non-loopback",
+        action="store_true",
+        help="explicitly allow exporting to a non-loopback collector",
+    )
+    export_metrics.add_argument("--queue-db", metavar="PATH", default=None)
+    export_metrics.add_argument("--port-store", metavar="PATH", default=None)
+    export_metrics.add_argument("--policy", metavar="FILE", default=None)
+    export_metrics.add_argument("--containment", action="store_true")
+    export_metrics.add_argument("--json", action="store_true")
+
+    mcp = sub.add_parser(
+        "mcp", help="run the read-only stdio MCP server (JSON-RPC on stdin/stdout)"
+    )
+    _add_store_args(mcp)
+    mcp.add_argument("--queue-db", metavar="PATH", default=None)
+    mcp.add_argument("--policy", metavar="FILE", default=None)
+
     demo = sub.add_parser(
         "demo", help="run synthetic mixed-GPU demo scenarios (no live hardware/state)"
     )
@@ -1745,6 +1987,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify_receipt.add_argument("path", help="receipt JSON file or JSONL receipt log")
     verify_receipt.add_argument("--json", action="store_true")
+    verify_receipt.add_argument(
+        "--public-key",
+        metavar="HEX",
+        default=None,
+        help="pinned Ed25519 public key (64 hex) for Ed25519-signed receipts",
+    )
     verify_receipt.add_argument(
         "--require-signature",
         action="store_true",
@@ -1786,6 +2034,11 @@ _HANDLERS = {
     "simulate": _cmd_simulate,
     "queue": _cmd_queue,
     "comfyui": _cmd_comfyui,
+    "keygen": _cmd_keygen,
+    "anchor": _cmd_anchor,
+    "metrics": _cmd_metrics,
+    "export-metrics": _cmd_export_metrics,
+    "mcp": _cmd_mcp,
     "verify-receipt": _cmd_verify_receipt,
     "replay": _cmd_replay,
     "serve": _cmd_serve,
@@ -1832,6 +2085,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         QueueError,
         PortError,
         ComfyUIError,
+        AnchorError,
+        Ed25519Error,
+        MetricsError,
+        McpToolError,
         ValueError,
         OSError,
     ) as exc:

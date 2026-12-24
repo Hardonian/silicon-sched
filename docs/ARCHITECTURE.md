@@ -43,7 +43,11 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
 | `ports.py` | Lease-scoped loopback TCP port reservations: flock-protected 0600 JSON store, stale-owner reclamation, bind probe, status/release. |
 | `adapters.py` | Loopback HTTP readiness probe (`wait_for_ready`, `is_http_ready`) and llama health URL helper. |
 | `comfyui.py` | Loopback ComfyUI client: `POST /prompt`, `GET /history/<id>`, completion/error polling; no auth/upload/websocket. |
-| `receipts.py` | Tamper-evident signed audit log: schema 1.1, hash chain, `seq`, `key_id`, `fencing_epoch`, HMAC-SHA256, `O_APPEND` log, verification with `authenticated`, truncation anchors. |
+| `ed25519.py` | Pure-stdlib RFC 8032 Ed25519: key derivation, sign, strict verify, 0600 seed file helpers; pinned to RFC test vectors. |
+| `anchors.py` | Append-only transparency anchors for receipt logs: signed `{seq, receipt_count, tail_hash}` records, prefix-tail/truncation/signature verification, off-host copy guidance. |
+| `metrics.py` | Count-only redacted snapshot collection, Prometheus text renderer, OTLP/JSON builder and loopback-by-default OTLP HTTP exporter. |
+| `mcp.py` | Read-only stdio MCP server: JSON-RPC 2.0 framing, initialize/ping/tools list+call, seven read-only tools (plan/emit_cmd/lease_status/queue_status/doctor/verify_receipt/metrics). |
+| `receipts.py` | Tamper-evident signed audit log: schema 1.1, hash chain, `seq`, `key_id`, `fencing_epoch`, HMAC-SHA256 or Ed25519, `O_APPEND` log, verification with `authenticated`, truncation anchors. |
 | `policy.py` | Deterministic TOML policy gate (pre-exec lint): `local_only` (argv + repo flags + env), `allowed_model_roots` for every model path in argv, precision/thermal/offload rules, `deny_by_default` + `allowed_engines` + `allowed_flags`. |
 | `api.py` | Hardened loopback-only `http.server`: timeouts, body limit, content-type, concurrency semaphore, `Host`/`Origin` validation, masking, re-probing topology cache, JSON request logs. |
 | `cli.py` | argparse CLI with stable exit codes and policy re-check immediately before spawn. |
@@ -322,6 +326,49 @@ cooldown file.**
   timeout handling. CLI `comfyui submit` wires load → submit → optional wait.
 - **HTTP API:** unchanged in v0.8 (no new endpoints); redaction tests remain
   the gate for any future endpoint.
+
+### 13. Provenance, metrics and MCP ecosystem (v0.9)
+
+- **Ed25519 (`ed25519.py`):** extended-coordinate twisted Edwards arithmetic
+  over GF(2²⁵⁵−19), SHA-512 per RFC 8032, canonical scalar check (`S < L`),
+  strict point decompression. `sign_receipt(..., ed25519_seed=...)` hashes the
+  receipt without `signature`, sets `key_id` to the public-key fingerprint,
+  recomputes `receipt_hash`, and attaches
+  `signature={alg:"ed25519", value, key_id, public_key}`. Verification accepts
+  Ed25519 only with a pinned public key that matches the embedded key; HMAC
+  receipts remain unchanged. `ReceiptLog` prefers an Ed25519 seed env file over
+  an HMAC key; bad key permissions fail closed. Receipt schema `1.1` is
+  unchanged (signature object is excluded from `receipt_hash`).
+- **Anchors (`anchors.py`):** anchors JSONL (`0600`, flock, `O_APPEND` +
+  fsync) with `schema_version=1`, ascending `seq`, `receipt_count`, `tail_hash`,
+  optional Ed25519 signature. `create_anchor` checks the log chain, refuses
+  truncation/rewrite relative to the newest anchor, and rejects empty logs.
+  `verify_anchors` checks the log chain, each anchor's prefix tail, monotonic
+  counts, truncation (`receipts < newest receipt_count`), unanchored trailing
+  receipts, and signatures against a pinned key.
+- **Metrics (`metrics.py`, `/metrics`):** snapshot gathers `LeaseManager.status`
+  + `doctor(fix=False)`, optional existing queue DB (`QueueManager.status`) and
+  port store (`PortManager.status`), policy hash and optional cached
+  containment backend. Prometheus 0.0.4 text with escaped labels; OTLP JSON
+  `resourceMetrics` gauges with stringified int64s. `/metrics` is read-only,
+  `Host`/`Origin`-checked, and returns `MetricsError` as a sanitized 500.
+  `export-metrics` POSTs OTLP JSON; loopback-only unless `--allow-non-loopback`.
+- **MCP (`mcp.py`):** newline-delimited JSON-RPC 2.0 on stdin/stdout.
+  `initialize` negotiates one of `2025-06-18`, `2025-03-26`, `2024-11-05`
+  (defaults to latest), advertises `tools.listChanged=false`; notifications get
+  no response; `tools/call` returns MCP content blocks with JSON text and
+  `isError` for tool errors; unknown tool/method/invalid params return JSON-RPC
+  errors. Tools are stateless read-only wrappers around `plan_placement`,
+  `generate_command`, lease/queue status, doctor, `verify_receipts` and
+  `collect_metrics`; workload/topology are inline JSON objects (no paths), and
+  policy is loaded once from `--policy`.
+- **Distribution:** `contrib/systemd/silicon-sched-serve.service` is an
+  optional hardened user unit; `.github/workflows/publish.yml` is manual
+  (`workflow_dispatch`, boolean `publish` default false), verifies the dispatch
+  ref is a matching `v*` tag, builds/smoke-tests, attests `dist/*` with
+  `actions/attest-build-provenance`, and publishes through the `pypi`
+  environment with OIDC `pypa/gh-action-pypi-publish`. All actions are pinned
+  to full commit SHAs.
 
 ## Exit codes (CLI)
 

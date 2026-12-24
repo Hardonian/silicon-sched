@@ -26,6 +26,69 @@ Workload ──► Capability Filter ──► Placement Solver ──► Lease 
                                           └──► serve    ──► hardened loopback /v1/* API
 ```
 
+## What's new in 0.9.0 (provenance & ecosystem)
+
+v0.9 makes receipts portable and verifiable beyond the host, exposes redacted
+metrics and a read-only agent interface, and documents distribution
+provenance.
+
+- **Ed25519 receipts (pure stdlib, RFC 8032):** `keygen --out key.seed` writes
+  a 0600 seed and prints only the public key. Set
+  `SILICON_SCHED_RECEIPT_ED25519_KEY_FILE` when appending receipt logs (or pass
+  `ed25519_seed` in Python) to sign each receipt with Ed25519; the signature
+  embeds the public key and `key_id`, and signs the canonical receipt without
+  its signature. `verify-receipt --public-key HEX` (or
+  `SILICON_SCHED_RECEIPT_PUBLIC_KEY`) verifies only when the receipt's embedded
+  key matches the pinned key; Ed25519 receipts without a pinned key are
+  reported invalid/unauthenticated. HMAC-SHA256 remains supported. All receipt
+  key env vars are stripped from supervised child environments.
+- **Transparency anchors:** `anchor create --log receipts.jsonl [--key-file
+  key.seed]` appends a signed record `{seq, receipt_count, tail_hash}` to
+  `receipts.jsonl.anchors.jsonl`; `anchor verify --log ... --public-key HEX
+  --require-signature` checks each anchor's prefix tail, rejects logs shorter
+  than the newest anchor (tail truncation), refuses to anchor a broken/rewritten
+  log, and reports unanchored trailing receipts. `anchor list` shows anchors.
+  Copy the anchors file off-host for independent truncation evidence.
+- **Metrics:** count-only, redacted snapshot (leases active/stale/total,
+  cooldown markers, queue counts by state, reserved ports, policy hash,
+  optional containment backend) via `metrics --format prometheus|json|otlp`,
+  the new loopback `GET /metrics` Prometheus endpoint, and
+  `export-metrics --endpoint URL` (OTLP/HTTP JSON; loopback only unless
+  `--allow-non-loopback`). No workload ids, hostnames, paths or GPU
+  identifiers are exported.
+- **Read-only stdio MCP server:** `silicon-sched mcp` speaks newline-delimited
+  JSON-RPC 2.0 (`initialize`, `ping`, `tools/list`, `tools/call`) with seven
+  read-only tools: `plan`, `emit_cmd`, `lease_status`, `queue_status`,
+  `doctor`, `verify_receipt`, `metrics`. No tool executes commands, mutates
+  leases or accepts file paths (workload/topology are JSON objects). Stdout is
+  protocol-only; tool failures return `isError: true`.
+- **Distribution:** `contrib/systemd/silicon-sched-serve.service` + README for
+  an optional user unit, and `.github/workflows/publish.yml` (manual dispatch,
+  default no-publish) that rebuilds + smoke-tests distributions, creates GitHub
+  artifact attestations (`actions/attest-build-provenance`), and publishes to
+  PyPI via OIDC trusted publishing only when `publish=true` in the `pypi`
+  environment. See [`docs/PUBLISHING.md`](docs/PUBLISHING.md).
+
+```bash
+# Ed25519 key, signed receipts, pinned verification
+silicon-sched keygen --out ~/.config/silicon-sched/receipt.key
+SILICON_SCHED_RECEIPT_ED25519_KEY_FILE=~/.config/silicon-sched/receipt.key \
+  silicon-sched run agent-64k --topology rig.json --receipt-out receipts.jsonl -- ...
+silicon-sched verify-receipt receipts.jsonl --public-key <64-hex> --require-signature
+
+# Anchors (copy the anchors file off-host)
+silicon-sched anchor create --log receipts.jsonl --key-file receipt.key
+silicon-sched anchor verify --log receipts.jsonl --public-key <64-hex> --require-signature
+
+# Metrics + loopback API endpoint
+silicon-sched metrics --format prometheus
+curl -s http://127.0.0.1:11490/metrics
+silicon-sched export-metrics --endpoint http://127.0.0.1:4318/v1/metrics
+
+# Read-only MCP server over stdio
+silicon-sched mcp --store ~/.local/state/silicon-sched/leases.json
+```
+
 ## What's new in 0.8.0 (queue, policy v2, serving adapters)
 
 v0.8 turns the planner into a single-host admission point and adds thin local
@@ -362,6 +425,7 @@ For CI, dry-runs, and "what-if I buy a second P40" planning, pass
 | `/v1/leases` | GET | Masked lease snapshot (read-only, no reaping, no raw commands) |
 | `/v1/plan` | GET (`?preset=` or `?workload=<json>`) / POST (workload JSON) | Dry-run placement + `exit_code`; never mutates leases/cooldown |
 | `/v1/policy` | GET | Active policy document + `policy_hash` |
+| `/metrics` | GET | Prometheus text metrics (count-only, redacted) |
 | `/v1/verify-receipt` | POST (receipt JSON, list, or `{"receipts": [...]}`) | Structural hash/chain verification; HMAC only when a bearer token is configured |
 | `/status`, `/plan` | GET / POST | Legacy v0.2 endpoints (masked, read-only) |
 
@@ -470,7 +534,11 @@ cooldown mutation.
 | `silicon-sched comfyui submit WORKFLOW.json [--url URL] [--timeout S] [--poll-interval S] [--no-wait] [--json]` | Loopback ComfyUI adapter: `POST /prompt` + poll `/history/<id>` (no upload/auth/websocket) |
 | `silicon-sched lease acquire [WORKLOAD] (--pid PID \| --hold) [--timeout S]` | Acquire a lease for an existing owner PID, or block holding it until SIGINT/SIGTERM |
 | `silicon-sched lease status\|release\|reap` | Lease store inspection/maintenance |
-| `silicon-sched verify-receipt <PATH> [--require-signature] [--expected-count N] [--expected-tail-hash SHA256] [--json]` | Verify hash, chain, seq, optional HMAC and truncation anchors (exit 0/2) |
+| `silicon-sched verify-receipt <PATH> [--require-signature] [--public-key HEX] [--expected-count N] [--expected-tail-hash SHA256] [--json]` | Verify hash, chain, seq, optional HMAC/Ed25519 signature and truncation anchors (exit 0/2) |
+| `silicon-sched keygen --out PATH [--json]` | Generate a 0600 Ed25519 receipt/anchor signing seed file; prints only the public key |
+| `silicon-sched anchor create --log PATH [--anchors PATH] [--key-file PATH] [--json]` / `anchor verify --log PATH [--public-key HEX] [--require-signature] [--json]` / `anchor list --anchors PATH [--json]` | Append-only transparency anchors of receipt log tails; verify prefix tails, truncation and signatures |
+| `silicon-sched metrics [--format prometheus\|json\|otlp] [--store PATH] [--queue-db PATH] [--port-store PATH] [--policy FILE] [--containment]` / `export-metrics --endpoint URL [--allow-non-loopback]` | Redacted count-only metrics in Prometheus text, JSON snapshot or OTLP JSON; optional OTLP/HTTP JSON push |
+| `silicon-sched mcp [--store PATH] [--queue-db PATH] [--policy FILE]` | Read-only stdio MCP server (JSON-RPC 2.0) with plan/emit_cmd/lease_status/queue_status/doctor/verify_receipt/metrics tools |
 | `silicon-sched replay <RECEIPT.json> [--policy FILE] [--json]` | Offline replay + deterministic drift diff |
 | `silicon-sched doctor [--store PATH] [--fix] [--containment] [--engines] [--engine-cache PATH] [--json]` | Store health: stale/reused/boot-mismatched leases, live fences, corruption, orphan temps, lock filesystem; `--containment` reports enforcement backends; `--engines` reports detected engine binaries + flag-cache state |
 | `silicon-sched calibrate\|stats --telemetry PATH [--window N] [--commit] [--calibration PATH] [--json]` | Telemetry summary and reserve/thermal suggestions; `--commit` merges observed workload peaks into the local calibration state (0600, atomic) |
@@ -569,6 +637,19 @@ errors (exit 4). See [`examples/config.toml`](examples/config.toml).
   them itself. When the policy sets them, unreadable/missing files fail closed;
   the binary hash is enforced whenever argv is present (emit/pre-spawn), not at
   argv-less plan time.
+- **Provenance scope.** Ed25519 is a pure-stdlib RFC 8032 implementation that is
+  not constant-time; it is intended for explicit offline/local signing and
+  public verification, not as a general crypto library. Ed25519 verification
+  counts as authenticated only with a pinned public key (embedded keys are
+  checked for substitution but never trusted alone). If the seed file is
+  present on the host while it is compromised, signatures made there are not
+  trustworthy; keep the seed off-host and sign explicitly. Anchors are local
+  append-only files: they detect truncation/rewrites only if a copy is kept
+  off-host or externally timestamped. Metrics export counts only; MCP is
+  read-only over stdio without authentication (local process trust) and does
+  not expose execution or file paths. The publish workflow never auto-publishes
+  (manual dispatch, `publish=false` by default) and requires PyPI trusted
+  publisher setup.
 - **Model budgets are derived estimates, not measurements.** `--from-gguf`
   parses GGUF v2/v3 headers and computes weights from tensor type
   bits-per-weight approximations (e.g. Q4_K ≈ 4.5 bpw) plus KV cache, a 5%
@@ -634,7 +715,8 @@ topologies).
 MIT — see [`LICENSE`](LICENSE). Citation metadata is in
 [`CITATION.cff`](CITATION.cff). Security policy: [`SECURITY.md`](SECURITY.md).
 Contributions: [`CONTRIBUTING.md`](CONTRIBUTING.md). Release notes:
-[`docs/RELEASE_NOTES_v0.8.0.md`](docs/RELEASE_NOTES_v0.8.0.md) (current),
+[`docs/RELEASE_NOTES_v0.9.0.md`](docs/RELEASE_NOTES_v0.9.0.md) (current),
+[`docs/RELEASE_NOTES_v0.8.0.md`](docs/RELEASE_NOTES_v0.8.0.md),
 [`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md),
 [`docs/RELEASE_NOTES_v0.6.0.md`](docs/RELEASE_NOTES_v0.6.0.md),
 [`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md) and

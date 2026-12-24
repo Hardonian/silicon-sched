@@ -1,0 +1,23 @@
+[Unit]
+Description=silicon-sched loopback control-plane API
+Documentation=https://github.com/Hardonian/silicon-sched
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env silicon-sched serve --host 127.0.0.1 --port 11490
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target

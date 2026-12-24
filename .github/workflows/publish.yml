@@ -1,0 +1,118 @@
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish built distributions to PyPI via trusted publishing (requires the pypi environment)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (node24)
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 (node24)
+        with:
+          python-version: "3.12"
+
+      - name: Verify dispatch ref is a v* tag matching package version
+        env:
+          RAW_REF: ${{ github.ref }}
+        run: |
+          python - <<'PY'
+          import os, pathlib, re, sys
+          raw_ref = os.environ["RAW_REF"]
+          if not raw_ref.startswith("refs/tags/v"):
+              sys.exit(f"publish workflow must run against a v* tag, got {raw_ref!r}")
+          tag = raw_ref[len("refs/tags/"):]
+          text = pathlib.Path("src/silicon_sched/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'__version__\s*=\s*"(.*?)"', text)
+          version = match.group(1) if match else ""
+          print(f"tag={tag} version={version}")
+          if tag != f"v{version}":
+              sys.exit(f"tag {tag!r} does not match package version v{version}")
+          PY
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Verify install smoke test
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install --upgrade pip >/dev/null
+          "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" --help >/dev/null
+          "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" --version
+          "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" demo >/dev/null
+          "$RUNNER_TEMP/smoke-venv/bin/silicon-sched" keygen --out "$RUNNER_TEMP/smoke-key" >/dev/null
+          test -f "$RUNNER_TEMP/smoke-key"
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: publish-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: publish-dist
+          path: dist/
+
+      - name: Attest build provenance (SLSA-style, GitHub artifact attestations)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
+
+  publish:
+    needs: [build, attest]
+    if: inputs.publish == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: publish-dist
+          path: dist/
+
+      - name: Publish to PyPI (trusted publishing, OIDC)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/

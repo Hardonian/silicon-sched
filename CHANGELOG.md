@@ -2,6 +2,35 @@
 
 All notable changes to this project are documented here.
 
+## [0.9.0] - 2026-12-23
+
+### Added
+
+- **Ed25519 receipts (`ed25519.py`, `receipts.py`)**: pure-stdlib RFC 8032
+  sign/verify, `keygen --out PATH` (0600 seed, public key printed),
+  `SILICON_SCHED_RECEIPT_ED25519_KEY_FILE` signing in `ReceiptLog`, pinned
+  `verify-receipt --public-key HEX` / `SILICON_SCHED_RECEIPT_PUBLIC_KEY`,
+  ed25519 key env vars always stripped from child env.
+- **Transparency anchors (`anchors.py`)**: `anchor create|verify|list` for
+  signed `{seq, receipt_count, tail_hash}` records; prefix tail, truncation,
+  rewrite and signature checks.
+- **Metrics (`metrics.py`, API `/metrics`)**: count-only redacted snapshot,
+  Prometheus text, OTLP/JSON builder, loopback-by-default `export-metrics`,
+  `metrics --format prometheus|json|otlp`, `/metrics` endpoint.
+- **Read-only stdio MCP server (`mcp.py`, `silicon-sched mcp`)**: JSON-RPC 2.0
+  initialize/ping/tools list+call; tools `plan`, `emit_cmd`, `lease_status`,
+  `queue_status`, `doctor`, `verify_receipt`, `metrics`.
+- **Distribution**: `contrib/systemd/silicon-sched-serve.service` + README;
+  `.github/workflows/publish.yml` manual trusted publishing + artifact
+  attestations; `docs/PUBLISHING.md`.
+
+### Changed
+
+- Receipt signature object accepts `alg: "ed25519"` with embedded
+  `public_key`; verification only authenticates with a pinned key.
+- `tests/test_packaging.py` covers new modules and verifies pinned actions in
+  `publish.yml`.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added
