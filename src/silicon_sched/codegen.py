@@ -279,9 +279,23 @@ def generate_command(
         argv += ["--host", host, "--port", str(port)]
         if workload.enable_jinja:
             argv += ["--jinja"]
+        if workload.chat_template_file:
+            argv += ["--chat-template-file", workload.chat_template_file]
     argv += ["--ctx-size", str(workload.ctx_size)]
     if workload.ubatch_size > 0:
         argv += ["--ubatch-size", str(workload.ubatch_size)]
+    if workload.ctx_size_draft > 0:
+        argv += ["--ctx-size-draft", str(workload.ctx_size_draft)]
+    if workload.spec_type:
+        argv += ["--spec-type", workload.spec_type]
+    if workload.moe_cache_mib > 0:
+        argv += ["--moe-cache-mib", str(workload.moe_cache_mib)]
+        if len(selected) == 1 and workload.moe_cache_mib < 12000:
+            warnings.append(
+                f"Small single-GPU --moe-cache-mib ({workload.moe_cache_mib} MiB) can thrash "
+                "PCIe on large MoE models; prefer static --n-cpu-moe on one GPU or a larger "
+                "multi-GPU cache budget."
+            )
     argv += ["--n-gpu-layers", "999"]
 
     if len(selected) > 1:

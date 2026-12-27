@@ -686,3 +686,34 @@ def test_volta_quantized_kv_warning(frankenstein: Topology) -> None:
 def test_negative_ubatch_size_rejected() -> None:
     with pytest.raises(ValueError, match="ubatch_size"):
         Workload(id="bad-ub", vram_required_mib=4096, ubatch_size=-1)
+    with pytest.raises(ValueError, match="ctx_size_draft"):
+        Workload(id="bad-cd", vram_required_mib=4096, ctx_size_draft=-1)
+    with pytest.raises(ValueError, match="moe_cache_mib"):
+        Workload(id="bad-mc", vram_required_mib=4096, moe_cache_mib=-1)
+
+
+def test_mtp_chat_template_and_small_moe_cache_guard(frankenstein: Topology) -> None:
+    workload = Workload(
+        id="moe-template-test",
+        kind="moe_hybrid",
+        vram_required_mib=38000,
+        requires_dtypes=("fp16",),
+        allow_multi_gpu=False,
+        allow_cpu_offload=True,
+        preferred_mem_class="hbm",
+        ctx_size=65536,
+        enable_jinja=True,
+        chat_template_file="templates/qwen35.jinja",
+        spec_type="mtp:n_max=1,p_min=0.0",
+        ctx_size_draft=8192,
+        moe_cache_mib=7500,
+    )
+    receipt = plan_placement(frankenstein, workload)
+    assert receipt.ok is True
+    plan = generate_command(receipt, workload, frankenstein)
+    assert plan.ok is True
+    assert "--chat-template-file" in plan.argv
+    assert "--spec-type" in plan.argv
+    assert "--ctx-size-draft" in plan.argv
+    assert "--moe-cache-mib" in plan.argv
+    assert any("thrash PCIe" in w for w in plan.warnings)
