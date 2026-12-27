@@ -769,13 +769,16 @@ topologies).
 MIT — see [`LICENSE`](LICENSE). Citation metadata is in
 [`CITATION.cff`](CITATION.cff). Security policy: [`SECURITY.md`](SECURITY.md).
 Contributions: [`CONTRIBUTING.md`](CONTRIBUTING.md). Release notes:
-[`docs/RELEASE_NOTES_v1.0.0.md`](docs/RELEASE_NOTES_v1.0.0.md) (current),
+[`docs/RELEASE_NOTES_v1.1.0.md`](docs/RELEASE_NOTES_v1.1.0.md) (current),
+[`docs/RELEASE_NOTES_v1.0.0.md`](docs/RELEASE_NOTES_v1.0.0.md),
 [`docs/RELEASE_NOTES_v0.9.0.md`](docs/RELEASE_NOTES_v0.9.0.md),
 [`docs/RELEASE_NOTES_v0.8.0.md`](docs/RELEASE_NOTES_v0.8.0.md),
 [`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md),
 [`docs/RELEASE_NOTES_v0.6.0.md`](docs/RELEASE_NOTES_v0.6.0.md),
 [`docs/RELEASE_NOTES_v0.5.1.md`](docs/RELEASE_NOTES_v0.5.1.md) and
 [`docs/RELEASE_NOTES_v0.5.0.md`](docs/RELEASE_NOTES_v0.5.0.md).
+Field benchmarks: [`docs/mixed-gpu-zen2-moe-tuning.md`](docs/mixed-gpu-zen2-moe-tuning.md)
+(turnkey scripts & systemd kit: [hardonia.store/p/mixed-gpu-local-llm-production-kit](https://hardonia.store/p/mixed-gpu-local-llm-production-kit)).
 Compatibility/migration: [`docs/MIGRATION.md`](docs/MIGRATION.md).
 Support matrix: [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md).
 Publishing/provenance: [`docs/PUBLISHING.md`](docs/PUBLISHING.md). Roadmap:
