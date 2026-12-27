@@ -132,7 +132,7 @@ def _dedupe(reasons: list[str], fallback: str) -> tuple[str, ...]:
     return tuple(deduped)
 
 
-_BOOL_FLAGS = frozenset({"--cpu-moe"})
+_BOOL_FLAGS = frozenset({"--cpu-moe", "--jinja"})
 _FLAG_ALIASES: dict[str, tuple[str, ...]] = {"-m": ("--model",), "--model": ("-m",)}
 _REQUIRED_LLAMA_FLAGS = ("-m", "--ctx-size", "--n-gpu-layers")
 _REQUIRED_SDCLI_FLAGS = ("-m", "--width", "--height", "--steps", "--cfg-scale", "-o")
@@ -277,7 +277,11 @@ def generate_command(
     argv: list[str] = [binary, "-m", model_path or workload.model_path]
     if binary == "llama-server":
         argv += ["--host", host, "--port", str(port)]
+        if workload.enable_jinja:
+            argv += ["--jinja"]
     argv += ["--ctx-size", str(workload.ctx_size)]
+    if workload.ubatch_size > 0:
+        argv += ["--ubatch-size", str(workload.ubatch_size)]
     argv += ["--n-gpu-layers", "999"]
 
     if len(selected) > 1:
@@ -312,11 +316,14 @@ def generate_command(
         capability = capability_for(gpu.compute_cap, gpu.vendor)
         flash_supported.append(capability is not None and capability.flash_attn)
     all_flash_supported = bool(selected) and all(flash_supported)
+    flash_enabled = False
     if workload.requires_flash_attn:
         argv += ["--flash-attn", "on"]
+        flash_enabled = True
     elif workload.prefer_flash_attn:
         if all_flash_supported:
             argv += ["--flash-attn", "on"]
+            flash_enabled = True
         else:
             unsupported = [
                 gpu.name
@@ -327,6 +334,21 @@ def generate_command(
                 "FlashAttention requested (prefer_flash_attn) but not supported by "
                 f"{', '.join(unsupported)}; --flash-attn omitted — q8_0 KV cache keeps "
                 "long-context VRAM lower."
+            )
+
+    if (flash_enabled or workload.prefer_flash_attn) and (
+        workload.cache_type_k != "f16" or workload.cache_type_v != "f16"
+    ):
+        volta_gpus = [
+            gpu.name
+            for gpu in selected
+            if gpu.vendor == "nvidia" and gpu.compute_cap == "7.0"
+        ]
+        if volta_gpus:
+            warnings.append(
+                f"Volta GPU ({', '.join(volta_gpus)}) dequantizes quantized KV cache "
+                f"({workload.cache_type_k}/{workload.cache_type_v}) to f16 on every "
+                "FlashAttention call; consider f16 KV cache when VRAM permits."
             )
 
     mtp_enabled = False

@@ -30,7 +30,13 @@ def _run(capsys: pytest.CaptureFixture[str], argv: list[str]) -> tuple[int, str,
 
 
 def test_builtin_presets_exist_and_validate() -> None:
-    assert PRESET_NAMES == ("agent-64k", "coding-fast-mtp", "image-gguf-safe", "moe-ram-offload")
+    assert PRESET_NAMES == (
+        "agent-64k",
+        "coding-fast-mtp",
+        "image-gguf-safe",
+        "moe-ram-offload",
+        "moe-hbm-64k",
+    )
     agent = get_preset("agent-64k")
     assert agent.ctx_size == 65536
     assert agent.prompt_profile == "long" and "long-prompt" in agent.tags

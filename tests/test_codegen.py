@@ -650,3 +650,39 @@ def test_cli_emit_cmd_requires_refusal_with_mocked_codegen(
     captured = capsys.readouterr()
     assert code == 2
     assert "synthetic refusal" in captured.err
+
+
+def test_enable_jinja_and_ubatch_size_in_codegen(frankenstein: Topology) -> None:
+    workload = get_preset("moe-hbm-64k")
+    receipt = plan_placement(frankenstein, workload)
+    assert receipt.ok is True
+    plan = generate_command(receipt, workload, frankenstein)
+    assert plan.ok is True
+    assert "--jinja" in plan.argv
+    assert "--ubatch-size" in plan.argv
+    idx = plan.argv.index("--ubatch-size")
+    assert plan.argv[idx + 1] == "2048"
+    assert "--n-cpu-moe" in plan.argv
+    assert "--cache-type-k" in plan.argv
+    assert plan.argv[plan.argv.index("--cache-type-k") + 1] == "f16"
+    assert not any("dequantizes quantized KV cache" in w for w in plan.warnings)
+
+    # llama-cli must not emit server-only --jinja
+    cli_plan = generate_command(receipt, workload, frankenstein, binary="llama-cli")
+    assert cli_plan.ok is True
+    assert "--jinja" not in cli_plan.argv
+    assert "--ubatch-size" in cli_plan.argv
+
+
+def test_volta_quantized_kv_warning(frankenstein: Topology) -> None:
+    agent = get_preset("agent-64k")
+    receipt = plan_placement(frankenstein, agent)
+    assert receipt.ok is True
+    plan = generate_command(receipt, agent, frankenstein)
+    assert plan.ok is True
+    assert any("dequantizes quantized KV cache" in w for w in plan.warnings)
+
+
+def test_negative_ubatch_size_rejected() -> None:
+    with pytest.raises(ValueError, match="ubatch_size"):
+        Workload(id="bad-ub", vram_required_mib=4096, ubatch_size=-1)

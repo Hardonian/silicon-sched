@@ -350,6 +350,8 @@ class Workload:
     cache_type_k: str = "f16"
     cache_type_v: str = "f16"
     n_cpu_moe: int = 0
+    ubatch_size: int = 0
+    enable_jinja: bool = False
     prefer_flash_attn: bool = False
     kv_cache_vram_mib: int = 0
     compute_buffer_mib: int = 0
@@ -393,6 +395,8 @@ class Workload:
             raise ValueError("Workload: ctx_size must be > 0")
         if self.n_cpu_moe < 0:
             raise ValueError("Workload: n_cpu_moe must be >= 0")
+        if self.ubatch_size < 0:
+            raise ValueError("Workload: ubatch_size must be >= 0")
         if self.kv_cache_vram_mib < 0:
             raise ValueError("Workload: kv_cache_vram_mib must be >= 0")
         if self.compute_buffer_mib < 0:
@@ -452,6 +456,8 @@ class Workload:
             cache_type_k=_as_str(data.get("cache_type_k", "f16"), "cache_type_k"),
             cache_type_v=_as_str(data.get("cache_type_v", "f16"), "cache_type_v"),
             n_cpu_moe=_as_int(data.get("n_cpu_moe", 0), "n_cpu_moe"),
+            ubatch_size=_as_int(data.get("ubatch_size", 0), "ubatch_size"),
+            enable_jinja=_as_bool(data.get("enable_jinja", False), "enable_jinja"),
             prefer_flash_attn=_as_bool(data.get("prefer_flash_attn", False), "prefer_flash_attn"),
             kv_cache_vram_mib=_as_int(data.get("kv_cache_vram_mib", 0), "kv_cache_vram_mib"),
             compute_buffer_mib=_as_int(data.get("compute_buffer_mib", 0), "compute_buffer_mib"),
@@ -483,6 +489,8 @@ class Workload:
             "cache_type_k": self.cache_type_k,
             "cache_type_v": self.cache_type_v,
             "n_cpu_moe": self.n_cpu_moe,
+            "ubatch_size": self.ubatch_size,
+            "enable_jinja": self.enable_jinja,
             "prefer_flash_attn": self.prefer_flash_attn,
             "kv_cache_vram_mib": self.kv_cache_vram_mib,
             "compute_buffer_mib": self.compute_buffer_mib,
